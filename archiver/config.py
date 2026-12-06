@@ -47,20 +47,32 @@ def _clamp_int(name: str, default: int, minimum: int, maximum: int) -> int:
     return value
 
 
+def _clamp_float(name: str, default: float, minimum: float, maximum: float) -> float:
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a number, got {raw!r}") from exc
+    return max(minimum, min(value, maximum))
+
+
 @dataclass(frozen=True)
 class Settings:
     api_id: int
     api_hash: str
     bot_token: str
-    user_session: str | None
-    user_session_file: Path
     bot_session_file: Path
+    db_path: Path
     owner_ids: frozenset[int]
     allowed_chat_ids: frozenset[str]
     allow_any_chat: bool
     concurrent_io: int
     transfer_workers: int
     min_parallel_size_bytes: int
+    max_batch_size: int
+    batch_delay_seconds: float
     tmp_download_dir: Path
     log_level: str
 
@@ -77,13 +89,12 @@ class Settings:
         except ValueError as exc:
             raise RuntimeError("API_ID must be an integer") from exc
 
-        user_session_file = Path(os.getenv("USER_SESSION_FILE", "sessions/user"))
         bot_session_file = Path(os.getenv("BOT_SESSION_FILE", "sessions/bot"))
+        db_path = Path(os.getenv("DB_PATH", "data/archiver.db"))
         tmp_download_dir = Path(os.getenv("TMP_DOWNLOAD_DIR", "tmp_media"))
 
-        # Ensure working directories exist
-        user_session_file.parent.mkdir(parents=True, exist_ok=True)
         bot_session_file.parent.mkdir(parents=True, exist_ok=True)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_download_dir.mkdir(parents=True, exist_ok=True)
 
         min_parallel_mb = _clamp_int("MIN_PARALLEL_SIZE_MB", default=5, minimum=1, maximum=100)
@@ -92,15 +103,16 @@ class Settings:
             api_id=api_id,
             api_hash=os.environ["API_HASH"].strip(),
             bot_token=os.environ["BOT_TOKEN"].strip(),
-            user_session=(os.getenv("USER_SESSION") or "").strip() or None,
-            user_session_file=user_session_file,
             bot_session_file=bot_session_file,
+            db_path=db_path,
             owner_ids=_parse_int_csv("OWNER_IDS"),
             allowed_chat_ids=frozenset(item.lower() for item in _parse_csv("ALLOWED_CHAT_IDS")),
             allow_any_chat=_parse_bool("ALLOW_ANY_CHAT", default=False),
             concurrent_io=_clamp_int("CONCURRENT_IO", default=4, minimum=1, maximum=8),
             transfer_workers=_clamp_int("TRANSFER_WORKERS", default=8, minimum=1, maximum=16),
             min_parallel_size_bytes=min_parallel_mb * 1024 * 1024,
+            max_batch_size=_clamp_int("MAX_BATCH_SIZE", default=100, minimum=1, maximum=500),
+            batch_delay_seconds=_clamp_float("BATCH_DELAY_SECONDS", default=1.5, minimum=0.0, maximum=30.0),
             tmp_download_dir=tmp_download_dir,
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
         )

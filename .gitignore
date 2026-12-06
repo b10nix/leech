@@ -1,0 +1,42 @@
+# Environment & secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+
+# Telegram sessions & SQLite database
+sessions/
+data/
+*.session
+*.session-journal
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Temporary downloaded media
+tmp_media/
+
+# Python virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Logs
+*.log
+logs/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

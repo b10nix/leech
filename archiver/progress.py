@@ -63,17 +63,19 @@ class _SpeedMeter:
 
 
 class ProgressTracker:
-    """Unified rate-limited progress renderer for single files and multi-file albums."""
+    """Unified rate-limited progress renderer for single files, albums, and batch runs."""
 
     def __init__(
         self,
         status_msg: Message,
         file_sizes: dict[int, int],
         *,
+        header_prefix: str = "",
         update_interval: float = 2.5,
     ) -> None:
         self._status_msg = status_msg
         self._total_files = len(file_sizes)
+        self._header_prefix = header_prefix.strip()
         self._update_interval = update_interval
 
         self._dl_done: dict[int, int] = {idx: 0 for idx in file_sizes}
@@ -116,7 +118,6 @@ class ProgressTracker:
         now = time.monotonic()
         if not force and now < self._next_allowed_edit:
             return
-
         if self._lock.locked() and not force:
             return
 
@@ -150,12 +151,14 @@ class ProgressTracker:
 
         dl_speed = self._dl_meter.update(dl_done, now)
         ul_speed = self._ul_meter.update(ul_done, now)
+        prefix = f"{self._header_prefix}\n" if self._header_prefix else ""
 
         if self._total_files == 1:
             if self._phase == "download":
                 ratio = dl_done / dl_total
                 eta = (dl_total - dl_done) / dl_speed if dl_speed > 0 else 0.0
                 return (
+                    f"{prefix}"
                     f"⬇️ **Downloading...**\n"
                     f"`{render_bar(ratio)}` **{ratio * 100:.1f}%**\n"
                     f"💾 {format_bytes(dl_done)} of {format_bytes(dl_total)}\n"
@@ -165,6 +168,7 @@ class ProgressTracker:
             ratio = ul_done / ul_total
             eta = (ul_total - ul_done) / ul_speed if ul_speed > 0 else 0.0
             return (
+                f"{prefix}"
                 f"⬆️ **Uploading...**\n"
                 f"`{render_bar(ratio)}` **{ratio * 100:.1f}%**\n"
                 f"💾 {format_bytes(ul_done)} of {format_bytes(ul_total)}\n"
@@ -172,7 +176,6 @@ class ProgressTracker:
                 f"⏳ ETA: `{format_duration(eta)}`"
             )
 
-        # Multi-file album view (combined DL + UL progress)
         combined_done = dl_done + ul_done
         combined_total = dl_total + ul_total
         ratio = combined_done / combined_total
@@ -180,6 +183,7 @@ class ProgressTracker:
         eta = (combined_total - combined_done) / active_speed if active_speed > 0 else 0.0
 
         return (
+            f"{prefix}"
             f"⚡ **Processing Album** ({len(self._completed_items)}/{self._total_files} ready)\n"
             f"`{render_bar(ratio)}` **{ratio * 100:.1f}%**\n"
             f"⬇️ DL: {format_bytes(dl_done)} / {format_bytes(dl_total)} (`{format_bytes(dl_speed)}/s`)\n"

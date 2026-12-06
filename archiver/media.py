@@ -12,6 +12,7 @@ from typing import Iterable, Optional, Sequence
 
 import aiofiles.os as aio_os
 from telethon import TelegramClient, functions, types, utils
+from telethon.errors import MediaInvalidError
 from telethon.tl.custom.message import Message
 
 from archiver.config import Settings
@@ -21,7 +22,6 @@ LOG = logging.getLogger(__name__)
 
 TELEGRAM_CAPTION_LIMIT = 1024
 
-# Supports public, private (t.me/c/...), and forum topic links (t.me/c/chat/topic/msg)
 LINK_RE = re.compile(
     r"(?ix)"
     r"""
@@ -98,8 +98,14 @@ def is_chat_allowed(entity: object, parsed: ParsedLink, settings: Settings) -> b
 
 
 def is_downloadable_media(message: Message) -> bool:
-    """Return True only for actual media files (photos/documents), skipping web previews/polls."""
     return bool(message.photo or message.document)
+
+
+def is_meaningful_message(message: Message) -> bool:
+    """Skip empty service messages (e.g. 'pinned a message', 'user joined')."""
+    if isinstance(message, types.MessageService) or getattr(message, "action", None):
+        return False
+    return bool(is_downloadable_media(message) or (message.raw_text or "").strip())
 
 
 def extract_filename(message: Message) -> str:
@@ -174,6 +180,65 @@ async def collect_album_or_single(
     return album
 
 
+async def collect_batch_units(
+    user_client: TelegramClient,
+    entity: object,
+    start_id: int,
+    end_id: int,
+) -> list[list[Message]]:
+    """
+    Fetch message range [start_id..end_id] in chunks of 100 and group albums cleanly.
+
+    Edge albums (partially overlapping start_id or end_id) are automatically expanded
+    so albums are never delivered half-cut.
+    """
+    if end_id < start_id:
+        start_id, end_id = end_id, start_id
+
+    all_ids = list(range(start_id, end_id + 1))
+    raw_messages: list[Message] = []
+
+    for offset in range(0, len(all_ids), 100):
+        chunk_ids = all_ids[offset : offset + 100]
+        fetched = await with_flood_retry(
+            lambda ids=chunk_ids: user_client.get_messages(entity, ids=ids),
+            f"fetch batch ids {chunk_ids[0]}-{chunk_ids[-1]}",
+        )
+        for msg in fetched:
+            if msg is not None and is_meaningful_message(msg):
+                raw_messages.append(msg)
+
+    raw_messages.sort(key=lambda m: m.id)
+
+    # Group contiguous/matching grouped_id messages into units
+    units: list[list[Message]] = []
+    seen_groups: set[int] = set()
+    by_group: dict[int, list[Message]] = {}
+    for msg in raw_messages:
+        if msg.grouped_id:
+            by_group.setdefault(msg.grouped_id, []).append(msg)
+
+    for msg in raw_messages:
+        if not msg.grouped_id:
+            units.append([msg])
+            continue
+
+        if msg.grouped_id in seen_groups:
+            continue
+        seen_groups.add(msg.grouped_id)
+
+        group_msgs = by_group[msg.grouped_id]
+        # Expand boundary albums if they touch start_id or end_id
+        if group_msgs[0].id == start_id or group_msgs[-1].id == end_id:
+            try:
+                group_msgs = await collect_album_or_single(user_client, entity, group_msgs[0])
+            except LookupError:
+                pass
+        units.append(sorted(group_msgs, key=lambda m: m.id))
+
+    return units
+
+
 def first_caption_message(messages: Sequence[Message]) -> Message:
     for msg in messages:
         if msg.raw_text:
@@ -186,7 +251,6 @@ async def transfer_thumbnail(
     user_client: TelegramClient,
     bot_client: TelegramClient,
 ) -> Optional[types.TypeInputFile]:
-    """Download document/video thumbnail into RAM and upload it to bot_client."""
     doc = message.document
     if not doc or not getattr(doc, "thumbs", None):
         return None
@@ -205,7 +269,6 @@ def _document_attributes(message: Message, file_name: str) -> list[types.TypeDoc
     if message.document:
         for attr in message.document.attributes or []:
             if isinstance(attr, types.DocumentAttributeVideo):
-                # Ensure inline streaming is enabled for transferred videos
                 attrs.append(
                     types.DocumentAttributeVideo(
                         duration=attr.duration,
@@ -274,14 +337,14 @@ async def send_single_media(
     bot_client: TelegramClient,
     destination: object,
     uploaded: UploadedMedia,
-    caption_source: Message,
+    caption_source: Optional[Message],
 ) -> None:
     peer = await bot_client.get_input_entity(destination)
-    raw_caption = caption_source.raw_text or ""
+    raw_caption = (caption_source.raw_text or "") if caption_source else ""
     overflow = len(raw_caption) > TELEGRAM_CAPTION_LIMIT
 
     caption = "" if overflow else raw_caption
-    entities = None if overflow else (caption_source.entities or None)
+    entities = None if (overflow or not caption_source) else (caption_source.entities or None)
 
     await with_flood_retry(
         lambda: bot_client(
@@ -296,8 +359,38 @@ async def send_single_media(
         f"send media msg {uploaded.message.id}",
     )
 
-    if overflow:
+    if overflow and caption_source:
         await send_text_only(bot_client, destination, caption_source)
+
+
+async def _prepare_album_item(
+    bot_client: TelegramClient,
+    peer: types.TypeInputPeer,
+    uploaded: UploadedMedia,
+    caption: str,
+    entities: Optional[list[types.TypeMessageEntity]],
+) -> types.InputSingleMedia:
+    """
+    Register uploaded media via UploadMediaRequest so SendMultiMediaRequest receives
+    valid server-side InputMediaPhoto / InputMediaDocument objects (fixes MediaInvalidError).
+    """
+    raw_media = build_input_media(uploaded)
+    media_result = await with_flood_retry(
+        lambda: bot_client(
+            functions.messages.UploadMediaRequest(peer=peer, media=raw_media)
+        ),
+        f"uploadMedia album item {uploaded.message.id}",
+    )
+    resolved_media = utils.get_input_media(media_result)
+    if getattr(uploaded.message.media, "spoiler", False) and hasattr(resolved_media, "spoiler"):
+        resolved_media.spoiler = True
+
+    return types.InputSingleMedia(
+        media=resolved_media,
+        message=caption,
+        random_id=_random_id(),
+        entities=entities,
+    )
 
 
 async def send_album_media(
@@ -314,28 +407,47 @@ async def send_album_media(
 
     for chunk_start in range(0, len(ordered), 10):
         chunk = ordered[chunk_start : chunk_start + 10]
-        multi_media: list[types.InputSingleMedia] = []
 
-        for offset, uploaded in enumerate(chunk):
-            attach_caption = (chunk_start == 0 and offset == 0) and not overflow
-            multi_media.append(
-                types.InputSingleMedia(
-                    media=build_input_media(uploaded),
-                    message=raw_caption if attach_caption else "",
-                    random_id=_random_id(),
-                    entities=(caption_source.entities or None) if attach_caption else None,
+        try:
+            multi_media = list(
+                await asyncio.gather(
+                    *(
+                        _prepare_album_item(
+                            bot_client=bot_client,
+                            peer=peer,
+                            uploaded=uploaded,
+                            caption=raw_caption if (chunk_start == 0 and offset == 0 and not overflow) else "",
+                            entities=(caption_source.entities or None)
+                            if (chunk_start == 0 and offset == 0 and not overflow)
+                            else None,
+                        )
+                        for offset, uploaded in enumerate(chunk)
+                    )
                 )
             )
 
-        await with_flood_retry(
-            lambda: bot_client(
-                functions.messages.SendMultiMediaRequest(
-                    peer=peer,
-                    multi_media=multi_media,
+            await with_flood_retry(
+                lambda mm=multi_media: bot_client(
+                    functions.messages.SendMultiMediaRequest(
+                        peer=peer,
+                        multi_media=mm,
+                    )
+                ),
+                f"send album chunk {chunk_start}",
+            )
+        except MediaInvalidError:
+            LOG.warning(
+                "Telegram rejected album chunk at %s with MediaInvalidError; falling back to individual sends",
+                chunk_start,
+            )
+            for offset, uploaded in enumerate(chunk):
+                attach = chunk_start == 0 and offset == 0 and not overflow
+                await send_single_media(
+                    bot_client,
+                    destination,
+                    uploaded,
+                    caption_source if attach else None,
                 )
-            ),
-            f"send album chunk {chunk_start}",
-        )
 
     if overflow:
         await send_text_only(bot_client, destination, caption_source)
