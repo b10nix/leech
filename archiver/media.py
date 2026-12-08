@@ -7,12 +7,14 @@ import random
 import re
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
 import aiofiles.os as aio_os
 from telethon import TelegramClient, functions, types, utils
 from telethon.errors import MediaInvalidError
+from telethon.extensions import markdown as tg_markdown
 from telethon.tl.custom.message import Message
 
 from archiver.config import Settings
@@ -21,6 +23,7 @@ from archiver.fast_transfer import with_flood_retry
 LOG = logging.getLogger(__name__)
 
 TELEGRAM_CAPTION_LIMIT = 1024
+MM_TZ = timezone(timedelta(hours=6, minutes=30))
 
 LINK_RE = re.compile(
     r"(?ix)"
@@ -51,7 +54,7 @@ class ParsedLink:
 class UploadedMedia:
     index: int
     message: Message
-    local_path: Path
+    local_path: Optional[Path]
     uploaded_file: types.TypeInputFile
     uploaded_thumb: Optional[types.TypeInputFile] = None
 
@@ -102,7 +105,6 @@ def is_downloadable_media(message: Message) -> bool:
 
 
 def is_meaningful_message(message: Message) -> bool:
-    """Skip empty service messages (e.g. 'pinned a message', 'user joined')."""
     if isinstance(message, types.MessageService) or getattr(message, "action", None):
         return False
     return bool(is_downloadable_media(message) or (message.raw_text or "").strip())
@@ -138,7 +140,10 @@ async def safe_remove(path: Path) -> None:
 
 
 async def cleanup_uploads(items: Iterable[UploadedMedia]) -> None:
-    await asyncio.gather(*(safe_remove(item.local_path) for item in items), return_exceptions=True)
+    await asyncio.gather(
+        *(safe_remove(item.local_path) for item in items if item.local_path is not None),
+        return_exceptions=True,
+    )
 
 
 async def fetch_target_message(
@@ -186,12 +191,6 @@ async def collect_batch_units(
     start_id: int,
     end_id: int,
 ) -> list[list[Message]]:
-    """
-    Fetch message range [start_id..end_id] in chunks of 100 and group albums cleanly.
-
-    Edge albums (partially overlapping start_id or end_id) are automatically expanded
-    so albums are never delivered half-cut.
-    """
     if end_id < start_id:
         start_id, end_id = end_id, start_id
 
@@ -210,7 +209,6 @@ async def collect_batch_units(
 
     raw_messages.sort(key=lambda m: m.id)
 
-    # Group contiguous/matching grouped_id messages into units
     units: list[list[Message]] = []
     seen_groups: set[int] = set()
     by_group: dict[int, list[Message]] = {}
@@ -228,7 +226,6 @@ async def collect_batch_units(
         seen_groups.add(msg.grouped_id)
 
         group_msgs = by_group[msg.grouped_id]
-        # Expand boundary albums if they touch start_id or end_id
         if group_msgs[0].id == start_id or group_msgs[-1].id == end_id:
             try:
                 group_msgs = await collect_album_or_single(user_client, entity, group_msgs[0])
@@ -317,6 +314,65 @@ def _random_id() -> int:
     return random.getrandbits(63)
 
 
+def build_admin_log_caption(
+    *,
+    user_id: int,
+    username: Optional[str],
+    account_name: str,
+    source_ref: str,
+    via_web: bool = False,
+    original_caption: str = "",
+) -> str:
+    now_mm = datetime.now(MM_TZ).strftime("%Y-%m-%d %H:%M:%S (+06:30)")
+    username_display = f"@{username}" if username else "None"
+    safe_name = account_name.strip() or "Unknown"
+    header = "🌐 **Admin Web UI Archive**" if via_web else "📥 **Archive Log**"
+
+    base = (
+        f"{header}\n"
+        f"👤 **Account Name:** {safe_name}\n"
+        f"🔗 **Username:** {username_display}\n"
+        f"🆔 **User ID:** `{user_id}`\n"
+        f"📅 **Date:** `{now_mm}`\n"
+        f"📎 **Source:** `{source_ref}`"
+    )
+    cleaned_orig = (original_caption or "").strip()
+    if cleaned_orig:
+        budget = TELEGRAM_CAPTION_LIMIT - len(base) - 20
+        if budget > 40:
+            snippet = cleaned_orig[:budget] + ("…" if len(cleaned_orig) > budget else "")
+            base = f"{base}\n\n📝 **Caption:**\n{snippet}"
+    return base
+
+
+async def _extract_sent_messages(
+    bot_client: TelegramClient,
+    destination: object,
+    updates: object,
+) -> list[Message]:
+    msgs: list[Message] = []
+    msg_ids: list[int] = []
+
+    for upd in getattr(updates, "updates", []) or []:
+        msg = getattr(upd, "message", None)
+        if isinstance(msg, types.Message):
+            msgs.append(msg)
+        elif isinstance(upd, types.UpdateMessageID):
+            msg_ids.append(upd.id)
+
+    if msgs:
+        return sorted(msgs, key=lambda m: m.id)
+
+    if msg_ids:
+        fetched = await bot_client.get_messages(destination, ids=msg_ids)
+        if isinstance(fetched, list):
+            return [m for m in fetched if isinstance(m, types.Message)]
+        if isinstance(fetched, types.Message):
+            return [fetched]
+
+    return []
+
+
 async def send_text_only(
     bot_client: TelegramClient,
     destination: object,
@@ -338,22 +394,31 @@ async def send_single_media(
     destination: object,
     uploaded: UploadedMedia,
     caption_source: Optional[Message],
-) -> None:
+    *,
+    override_caption: Optional[str] = None,
+) -> list[Message]:
     peer = await bot_client.get_input_entity(destination)
-    raw_caption = (caption_source.raw_text or "") if caption_source else ""
-    overflow = len(raw_caption) > TELEGRAM_CAPTION_LIMIT
 
-    caption = "" if overflow else raw_caption
-    entities = None if (overflow or not caption_source) else (caption_source.entities or None)
+    if override_caption is not None:
+        caption, entities = tg_markdown.parse(override_caption)
+        if len(caption) > TELEGRAM_CAPTION_LIMIT:
+            caption = caption[: TELEGRAM_CAPTION_LIMIT - 1] + "…"
+            entities = None
+        overflow = False
+    else:
+        raw_caption = (caption_source.raw_text or "") if caption_source else ""
+        overflow = len(raw_caption) > TELEGRAM_CAPTION_LIMIT
+        caption = "" if overflow else raw_caption
+        entities = None if (overflow or not caption_source) else (caption_source.entities or None)
 
-    await with_flood_retry(
+    updates = await with_flood_retry(
         lambda: bot_client(
             functions.messages.SendMediaRequest(
                 peer=peer,
                 media=build_input_media(uploaded),
                 message=caption,
                 random_id=_random_id(),
-                entities=entities,
+                entities=entities or None,
             )
         ),
         f"send media msg {uploaded.message.id}",
@@ -361,6 +426,8 @@ async def send_single_media(
 
     if overflow and caption_source:
         await send_text_only(bot_client, destination, caption_source)
+
+    return await _extract_sent_messages(bot_client, destination, updates)
 
 
 async def _prepare_album_item(
@@ -370,10 +437,6 @@ async def _prepare_album_item(
     caption: str,
     entities: Optional[list[types.TypeMessageEntity]],
 ) -> types.InputSingleMedia:
-    """
-    Register uploaded media via UploadMediaRequest so SendMultiMediaRequest receives
-    valid server-side InputMediaPhoto / InputMediaDocument objects (fixes MediaInvalidError).
-    """
     raw_media = build_input_media(uploaded)
     media_result = await with_flood_retry(
         lambda: bot_client(
@@ -389,7 +452,7 @@ async def _prepare_album_item(
         media=resolved_media,
         message=caption,
         random_id=_random_id(),
-        entities=entities,
+        entities=entities or None,
     )
 
 
@@ -398,12 +461,25 @@ async def send_album_media(
     destination: object,
     uploaded_items: Sequence[UploadedMedia],
     caption_source: Message,
-) -> None:
+    *,
+    override_caption: Optional[str] = None,
+) -> list[Message]:
     peer = await bot_client.get_input_entity(destination)
     ordered = sorted(uploaded_items, key=lambda item: item.index)
 
-    raw_caption = caption_source.raw_text or ""
-    overflow = len(raw_caption) > TELEGRAM_CAPTION_LIMIT
+    if override_caption is not None:
+        parsed_caption, parsed_entities = tg_markdown.parse(override_caption)
+        if len(parsed_caption) > TELEGRAM_CAPTION_LIMIT:
+            parsed_caption = parsed_caption[: TELEGRAM_CAPTION_LIMIT - 1] + "…"
+            parsed_entities = None
+        overflow = False
+    else:
+        raw_caption = caption_source.raw_text or ""
+        overflow = len(raw_caption) > TELEGRAM_CAPTION_LIMIT
+        parsed_caption = "" if overflow else raw_caption
+        parsed_entities = None if overflow else (caption_source.entities or None)
+
+    sent_messages: list[Message] = []
 
     for chunk_start in range(0, len(ordered), 10):
         chunk = ordered[chunk_start : chunk_start + 10]
@@ -416,17 +492,15 @@ async def send_album_media(
                             bot_client=bot_client,
                             peer=peer,
                             uploaded=uploaded,
-                            caption=raw_caption if (chunk_start == 0 and offset == 0 and not overflow) else "",
-                            entities=(caption_source.entities or None)
-                            if (chunk_start == 0 and offset == 0 and not overflow)
-                            else None,
+                            caption=parsed_caption if (chunk_start == 0 and offset == 0) else "",
+                            entities=parsed_entities if (chunk_start == 0 and offset == 0) else None,
                         )
                         for offset, uploaded in enumerate(chunk)
                     )
                 )
             )
 
-            await with_flood_retry(
+            updates = await with_flood_retry(
                 lambda mm=multi_media: bot_client(
                     functions.messages.SendMultiMediaRequest(
                         peer=peer,
@@ -435,19 +509,63 @@ async def send_album_media(
                 ),
                 f"send album chunk {chunk_start}",
             )
+            sent_messages.extend(await _extract_sent_messages(bot_client, destination, updates))
         except MediaInvalidError:
             LOG.warning(
                 "Telegram rejected album chunk at %s with MediaInvalidError; falling back to individual sends",
                 chunk_start,
             )
             for offset, uploaded in enumerate(chunk):
-                attach = chunk_start == 0 and offset == 0 and not overflow
-                await send_single_media(
+                attach = chunk_start == 0 and offset == 0
+                msgs = await send_single_media(
                     bot_client,
                     destination,
                     uploaded,
-                    caption_source if attach else None,
+                    caption_source if (attach and override_caption is None and not overflow) else None,
+                    override_caption=override_caption if attach else None,
                 )
+                sent_messages.extend(msgs)
 
     if overflow:
         await send_text_only(bot_client, destination, caption_source)
+
+    return sent_messages
+
+
+async def post_to_admin_log(
+    *,
+    bot_client: TelegramClient,
+    log_channel: Optional[int | str],
+    sent_messages: Sequence[Message],
+    user_id: int,
+    username: Optional[str],
+    account_name: str,
+    source_ref: str,
+) -> None:
+    if not log_channel or not sent_messages:
+        return
+
+    media_list = [m.media for m in sent_messages if getattr(m, "media", None)]
+    if not media_list:
+        return
+
+    log_caption = build_admin_log_caption(
+        user_id=user_id,
+        username=username,
+        account_name=account_name,
+        source_ref=source_ref,
+        via_web=False,
+    )
+
+    try:
+        file_arg = media_list if len(media_list) > 1 else media_list[0]
+        await with_flood_retry(
+            lambda: bot_client.send_file(
+                log_channel,
+                file=file_arg,
+                caption=log_caption,
+            ),
+            f"admin log for user {user_id}",
+        )
+    except Exception as exc:
+        LOG.warning("Failed to post media to admin log channel %s: %s", log_channel, exc)

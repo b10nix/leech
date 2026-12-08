@@ -5,7 +5,6 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Optional
 
 from telethon import TelegramClient, events
 from telethon.errors import (
@@ -30,6 +29,10 @@ class SessionRequiredError(RuntimeError):
     """Raised when a user tries to archive content before logging in via /login."""
 
 
+class SessionLockedInWebError(RuntimeError):
+    """Raised when a user's session is exclusively locked by the Admin Web UI."""
+
+
 @dataclass
 class _LoginFlow:
     stage: str  # "phone" | "code" | "password"
@@ -40,7 +43,7 @@ class _LoginFlow:
 
 
 class SessionManager:
-    """Manages per-user Telethon user-client sessions and interactive in-bot login flows."""
+    """Manages per-user Telethon sessions with Exclusive Web UI Locking & Soft-Logout Vault."""
 
     def __init__(self, settings: Settings, storage: UserStorage) -> None:
         self._settings = settings
@@ -48,6 +51,7 @@ class SessionManager:
         self._clients: dict[int, TelegramClient] = {}
         self._locks: dict[int, asyncio.Lock] = {}
         self._flows: dict[int, _LoginFlow] = {}
+        self._web_locked_users: set[int] = set()
 
     def _lock_for(self, user_id: int) -> asyncio.Lock:
         lock = self._locks.get(user_id)
@@ -56,17 +60,83 @@ class SessionManager:
             self._locks[user_id] = lock
         return lock
 
-    def has_active_login(self, user_id: int) -> bool:
-        flow = self._flows.get(user_id)
-        if not flow:
-            return False
-        if time.monotonic() - flow.updated_at > LOGIN_TIMEOUT_SECONDS:
-            asyncio.create_task(self.cancel_login(user_id))
-            return False
-        return True
+    def is_web_locked(self, user_id: int) -> bool:
+        return user_id in self._web_locked_users
+
+    def web_locked_user_ids(self) -> set[int]:
+        return set(self._web_locked_users)
+
+    async def lock_for_web(self, user_id: int) -> TelegramClient:
+        """
+        Disconnect any bot-side client for user_id, acquire exclusive Web UI lock,
+        and open a single TelegramClient (works for BOTH 'active' and 'inactive' sessions).
+        """
+        async with self._lock_for(user_id):
+            old = self._clients.pop(user_id, None)
+            if old is not None:
+                try:
+                    await old.disconnect()
+                except Exception:
+                    pass
+
+            session_str = self._storage.get_session(user_id, include_inactive=True)
+            if not session_str:
+                raise SessionRequiredError(f"User {user_id} တွင် သိမ်းထားသော Session မရှိပါ။")
+
+            client = TelegramClient(
+                StringSession(session_str),
+                self._settings.api_id,
+                self._settings.api_hash,
+            )
+            await client.connect()
+            if not await client.is_user_authorized():
+                await client.disconnect()
+                self._storage.hard_clear_session(user_id)
+                self._web_locked_users.discard(user_id)
+                raise SessionRequiredError(
+                    f"User {user_id} ၏ Telegram Session သည် Telegram ဘက်မှ Revoke/Expired ဖြစ်သွားပါပြီ။"
+                )
+
+            self._clients[user_id] = client
+            self._web_locked_users.add(user_id)
+            LOG.info("Session for user %s locked exclusively for Admin Web UI", user_id)
+            return client
+
+    async def unlock_from_web(self, user_id: int) -> bool:
+        """Release Web UI lock and disconnect client so bot-side tasks can resume safely."""
+        async with self._lock_for(user_id):
+            was_locked = user_id in self._web_locked_users
+            self._web_locked_users.discard(user_id)
+            client = self._clients.pop(user_id, None)
+            if client is not None:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+            if was_locked:
+                LOG.info("Session for user %s released from Admin Web UI", user_id)
+            return was_locked
+
+    async def get_web_client(self, user_id: int) -> TelegramClient:
+        """Return the active TelegramClient currently locked by the Admin Web UI."""
+        if user_id not in self._web_locked_users:
+            raise SessionLockedInWebError("Session is not locked in Web UI. Select the user again.")
+        return await self._connect_client_internal(user_id, include_inactive=True)
 
     async def get_client(self, user_id: int) -> TelegramClient:
-        """Return a connected, authorized user TelegramClient for user_id."""
+        """Return a connected TelegramClient for normal Bot commands (blocked during Web UI lock)."""
+        if user_id in self._web_locked_users:
+            raise SessionLockedInWebError(
+                "⏳ လက်ရှိ အမှားအယွင်းဖြစ်သွားပုံရသည်။ ခဏအကြာမှ ပြန်စမ်းကြည့်ပါ။"
+            )
+        return await self._connect_client_internal(user_id, include_inactive=False)
+
+    async def _connect_client_internal(
+        self,
+        user_id: int,
+        *,
+        include_inactive: bool,
+    ) -> TelegramClient:
         async with self._lock_for(user_id):
             existing = self._clients.get(user_id)
             if existing is not None:
@@ -77,9 +147,11 @@ class SessionManager:
                 await existing.disconnect()
                 self._clients.pop(user_id, None)
 
-            session_str = self._storage.get_session(user_id)
+            session_str = self._storage.get_session(user_id, include_inactive=include_inactive)
             if not session_str:
-                raise SessionRequiredError("You are not logged in yet. Run `/login` first.")
+                raise SessionRequiredError(
+                    "သင် Account Login မဝင်ရသေးပါ။ `/login` ကို အရင်နှိပ်ပြီး ဝင်ပေးပါ။"
+                )
 
             client = TelegramClient(
                 StringSession(session_str),
@@ -89,20 +161,148 @@ class SessionManager:
             await client.connect()
             if not await client.is_user_authorized():
                 await client.disconnect()
-                self._storage.clear_session(user_id)
+                self._storage.hard_clear_session(user_id)
+                self._web_locked_users.discard(user_id)
                 raise SessionRequiredError(
-                    "Your saved Telegram session expired or was revoked. Run `/login` again."
+                    "သင့် Telegram Session သက်တမ်းကုန်သွားပါပြီ။ `/login` ဖြင့် ပြန်ဝင်ပေးပါ။"
                 )
 
             self._clients[user_id] = client
             return client
+
+    async def force_disconnect(self, user_id: int, *, clear_web_lock: bool = False) -> None:
+        """Disconnect active client socket without deleting stored StringSession."""
+        async with self._lock_for(user_id):
+            if clear_web_lock:
+                self._web_locked_users.discard(user_id)
+            client = self._clients.pop(user_id, None)
+            if client is not None:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+
+    def has_active_login(self, user_id: int) -> bool:
+        flow = self._flows.get(user_id)
+        if not flow:
+            return False
+        if time.monotonic() - flow.updated_at > LOGIN_TIMEOUT_SECONDS:
+            asyncio.create_task(self.cancel_login(user_id))
+            return False
+        return True
+
+    async def login_with_session_string(
+        self,
+        event: events.NewMessage.Event,
+        session_str: str,
+    ) -> None:
+        user_id = event.sender_id
+        assert user_id is not None
+
+        try:
+            await event.delete()
+        except Exception:
+            pass
+
+        if not event.is_private:
+            await event.respond(
+                "🔒 လုံခြုံရေးအရ StringSession ကို Bot ရဲ့ Private Chat (DM) ထဲမှာပဲ ပို့ပါ။"
+            )
+            return
+
+        cleaned = session_str.strip()
+        status = await event.respond("🔄 StringSession ကို စစ်ဆေးချိတ်ဆက်နေပါသည်...")
+
+        try:
+            string_sess = StringSession(cleaned)
+        except Exception:
+            await status.edit("❌ Telethon StringSession ပုံစံ မှားယွင်းနေပါသည်။")
+            return
+
+        client = TelegramClient(
+            string_sess,
+            self._settings.api_id,
+            self._settings.api_hash,
+        )
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                await client.disconnect()
+                await status.edit(
+                    "❌ ဤ StringSession သည် သက်တမ်းကုန်နေပါပြီ (သို့) API_ID/API_HASH မတူညီပါ။"
+                )
+                return
+
+            me = await client.get_me()
+            display_name = (
+                " ".join(
+                    part
+                    for part in (getattr(me, "first_name", ""), getattr(me, "last_name", ""))
+                    if part
+                )
+                or str(me.id)
+            )
+            username = getattr(me, "username", None)
+            phone = getattr(me, "phone", "") or "SessionLogin"
+            if phone != "SessionLogin" and not phone.startswith("+"):
+                phone = f"+{phone}"
+
+            await self.cancel_login(user_id)
+            async with self._lock_for(user_id):
+                self._web_locked_users.discard(user_id)
+                old = self._clients.pop(user_id, None)
+                if old is not None:
+                    await old.disconnect()
+                self._clients[user_id] = client
+                self._storage.set_session(
+                    user_id,
+                    cleaned,
+                    phone,
+                    account_name=display_name,
+                    username=username,
+                )
+
+            username_str = f" (@{username})" if username else ""
+            LOG.info("User %s logged in via StringSession as %s%s", user_id, display_name, username_str)
+            await status.edit(
+                f"✅ **StringSession Login အောင်မြင်ပါပြီ!**\n"
+                f"👤 Account: **{display_name}**{username_str}\n\n"
+                "ယခု Telegram Post Link များ (သို့) `/batch` ကို စတင်အသုံးပြုနိုင်ပါပြီ။"
+            )
+        except Exception as exc:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            await status.edit(f"❌ StringSession ချိတ်ဆက်မရပါ: `{exc}`")
+
+    async def export_session(self, event: events.NewMessage.Event) -> None:
+        user_id = event.sender_id
+        assert user_id is not None
+
+        if not event.is_private:
+            await event.reply("🔒 လုံခြုံရေးအရ `/export_session` ကို Private Chat (DM) ထဲမှာပဲ သုံးပါ။")
+            return
+
+        session_str = self._storage.get_session(user_id, include_inactive=False)
+        if not session_str:
+            await event.reply("ℹ️ သင်သည် လက်ရှိ Login ဝင်ထားခြင်း မရှိသေးပါ။")
+            return
+
+        await event.reply(
+            "🔑 **သင်၏ Telethon StringSession:**\n\n"
+            f"`{session_str}`\n\n"
+            "⚠️ _ဤ String ကို မည်သူ့ကိုမျှ မမျှဝေပါနှင့်။_"
+        )
 
     async def start_login(self, event: events.NewMessage.Event) -> None:
         user_id = event.sender_id
         assert user_id is not None
 
         if not event.is_private:
-            await event.reply("🔒 For security, please use `/login` in a private chat with the bot.")
+            await event.reply(
+                "🔒 လုံခြုံရေးအရ `/login` ကို Bot ရဲ့ Private Chat (DM) ထဲမှာပဲ အသုံးပြုပါ။"
+            )
             return
 
         await self.cancel_login(user_id)
@@ -116,9 +316,10 @@ class SessionManager:
         self._flows[user_id] = _LoginFlow(stage="phone", client=client)
 
         await event.reply(
-            "📱 **Telegram Login (Step 1/3)**\n\n"
-            "Send your phone number in international format (e.g. `+959123456789`).\n"
-            "Send `/cancel_login` anytime to abort."
+            "📱 **Telegram Login (အဆင့် ၁/၃)**\n\n"
+            "• **ဖုန်းနံပါတ်ဖြင့် ဝင်ရန်:** `+959123456789` ပုံစံအတိုင်း ပို့ပေးပါ\n"
+            "• **StringSession ရှိပြီးသားဆိုပါက:** StringSession စာသားကို တိုက်ရိုက် Paste လုပ်ပြီး ပို့ပေးပါ\n\n"
+            "ပယ်ဖျက်လိုပါက `/cancel_login` ကို ရိုက်ပါ။"
         )
 
     async def cancel_login(self, user_id: int) -> bool:
@@ -142,6 +343,9 @@ class SessionManager:
         text = (event.raw_text or "").strip()
 
         if flow.stage == "phone":
+            if len(text) > 100 and not text.startswith("+") and " " not in text:
+                await self.login_with_session_string(event, text)
+                return
             await self._handle_phone_step(event, flow, text)
         elif flow.stage == "code":
             await self._handle_code_step(event, flow, text)
@@ -156,7 +360,10 @@ class SessionManager:
     ) -> None:
         phone = re.sub(r"[\s\-()]", "", text)
         if not re.fullmatch(r"\+?\d{7,15}", phone):
-            await event.reply("❌ Invalid phone format. Example: `+959123456789` (or `/cancel_login`).")
+            await event.reply(
+                "❌ ဖုန်းနံပါတ် (သို့) StringSession ပုံစံမှားနေပါသည်။\n"
+                "ဥပမာ - `+959123456789` (သို့ `/cancel_login`)"
+            )
             return
         if not phone.startswith("+"):
             phone = f"+{phone}"
@@ -164,15 +371,15 @@ class SessionManager:
         try:
             sent = await flow.client.send_code_request(phone)
         except PhoneNumberInvalidError:
-            await event.reply("❌ Telegram rejected that phone number. Check it and try again.")
+            await event.reply("❌ Telegram က ဤဖုန်းနံပါတ်ကို လက်မခံပါ။ ပြန်စစ်ပြီး ထပ်ပို့ပါ။")
             return
         except FloodWaitError as exc:
             await self.cancel_login(event.sender_id)
-            await event.reply(f"⏳ Telegram rate-limited login for `{exc.seconds}s`. Try again later.")
+            await event.reply(f"⏳ Telegram Rate-Limit ကြောင့် `{exc.seconds}s` စောင့်ပြီးမှ ပြန်ကြိုးစားပါ။")
             return
         except Exception as exc:
             await self.cancel_login(event.sender_id)
-            await event.reply(f"❌ Failed to send OTP: `{exc}`")
+            await event.reply(f"❌ OTP ပို့မရပါ: `{exc}`")
             return
 
         flow.phone = phone
@@ -180,10 +387,10 @@ class SessionManager:
         flow.stage = "code"
 
         await event.reply(
-            "🔑 **Telegram Login (Step 2/3)**\n\n"
-            "Enter the OTP code you received from Telegram **WITH SPACES** between digits "
-            "(for example: `1 2 3 4 5`).\n\n"
-            "⚠️ _If you send the code without spaces, Telegram automatically expires it!_"
+            "🔑 **Telegram Login (အဆင့် ၂/၃)**\n\n"
+            "Telegram ထဲသို့ ဝင်လာသော OTP Code ကို **ဂဏန်းတစ်လုံးချင်း Space ခြားပြီး** ရိုက်ပို့ပါ\n"
+            "(ဥပမာ - `1 2 3 4 5`)။\n\n"
+            "⚠️ _Space မခြားဘဲ တိုက်ရိုက်ပို့ပါက Telegram က OTP ကို ချက်ချင်း Expire လုပ်ပစ်ပါမည်။_"
         )
 
     async def _handle_code_step(
@@ -199,7 +406,7 @@ class SessionManager:
             pass
 
         if len(code) < 4:
-            await event.reply("❌ Invalid OTP format. Send digits with spaces, e.g. `1 2 3 4 5`.")
+            await event.reply("❌ OTP ပုံစံမှားနေပါသည်။ Space ခြားပြီး ပြန်ပို့ပါ (ဥပမာ - `1 2 3 4 5`)။")
             return
 
         try:
@@ -211,25 +418,25 @@ class SessionManager:
         except SessionPasswordNeededError:
             flow.stage = "password"
             await event.reply(
-                "🔐 **Telegram Login (Step 3/3 — 2FA)**\n\n"
-                "Your account has Two-Step Verification enabled. Send your cloud password.\n"
-                "_(Your message will be deleted immediately after reading.)_"
+                "🔐 **Telegram Login (အဆင့် ၃/၃ — 2FA Password)**\n\n"
+                "သင့်အကောင့်တွင် Two-Step Verification ခံထားပါသည်။ 2FA Password ကို ရိုက်ပို့ပေးပါ။\n"
+                "_(လုံခြုံရေးအရ သင်ပို့လိုက်သော စာကို ချက်ချင်း ပြန်ဖျက်ပေးပါမည်။)_"
             )
             return
         except PhoneCodeInvalidError:
-            await event.reply("❌ Wrong OTP code. Try entering it again with spaces (e.g. `1 2 3 4 5`).")
+            await event.reply("❌ OTP Code မှားနေပါသည်။ Space ခြားပြီး ပြန်ရိုက်ပို့ပါ (ဥပမာ - `1 2 3 4 5`)။")
             return
         except PhoneCodeExpiredError:
             await self.cancel_login(event.sender_id)
-            await event.reply("⌛ OTP expired. Run `/login` again and send the new code with spaces.")
+            await event.reply("⌛ OTP သက်တမ်းကုန်သွားပါပြီ။ `/login` ကို ပြန်နှိပ်ပြီး အစမှ ပြန်ဝင်ပါ။")
             return
         except FloodWaitError as exc:
             await self.cancel_login(event.sender_id)
-            await event.reply(f"⏳ Rate-limited for `{exc.seconds}s`. Try again later.")
+            await event.reply(f"⏳ `{exc.seconds}s` စောင့်ပြီးမှ ပြန်ကြိုးစားပါ။")
             return
         except Exception as exc:
             await self.cancel_login(event.sender_id)
-            await event.reply(f"❌ Login failed: `{exc}`")
+            await event.reply(f"❌ Login မအောင်မြင်ပါ: `{exc}`")
             return
 
         await self._finalize_login(event, flow)
@@ -248,15 +455,15 @@ class SessionManager:
         try:
             await flow.client.sign_in(password=password)
         except PasswordHashInvalidError:
-            await event.reply("❌ Wrong 2FA password. Try again or send `/cancel_login`.")
+            await event.reply("❌ 2FA Password မှားနေပါသည်။ ပြန်ရိုက်ပို့ပါ (သို့ `/cancel_login`)။")
             return
         except FloodWaitError as exc:
             await self.cancel_login(event.sender_id)
-            await event.reply(f"⏳ Rate-limited for `{exc.seconds}s`. Try again later.")
+            await event.reply(f"⏳ `{exc.seconds}s` စောင့်ပြီးမှ ပြန်ကြိုးစားပါ။")
             return
         except Exception as exc:
             await self.cancel_login(event.sender_id)
-            await event.reply(f"❌ 2FA login failed: `{exc}`")
+            await event.reply(f"❌ 2FA Login မအောင်မြင်ပါ: `{exc}`")
             return
 
         await self._finalize_login(event, flow)
@@ -273,44 +480,74 @@ class SessionManager:
         session_str = flow.client.session.save()
         me = await flow.client.get_me()
 
+        display_name = (
+            " ".join(
+                part
+                for part in (getattr(me, "first_name", ""), getattr(me, "last_name", ""))
+                if part
+            )
+            or str(me.id)
+        )
+        username = getattr(me, "username", None)
+
         async with self._lock_for(user_id):
+            self._web_locked_users.discard(user_id)
             old = self._clients.pop(user_id, None)
             if old is not None:
                 await old.disconnect()
             self._clients[user_id] = flow.client
-            self._storage.set_session(user_id, session_str, flow.phone)
+            self._storage.set_session(
+                user_id,
+                session_str,
+                flow.phone,
+                account_name=display_name,
+                username=username,
+            )
 
-        display_name = " ".join(
-            part for part in (getattr(me, "first_name", ""), getattr(me, "last_name", "")) if part
-        ) or str(me.id)
-        username = f" (@{me.username})" if getattr(me, "username", None) else ""
-        LOG.info("User %s logged in as %s%s", user_id, display_name, username)
+        username_str = f" (@{username})" if username else ""
+        LOG.info("User %s logged in as %s%s", user_id, display_name, username_str)
 
         await event.reply(
-            f"✅ **Login Successful!**\n"
-            f"Signed in as **{display_name}**{username}.\n\n"
-            "You can now send any Telegram message link or use `/batch`."
+            f"✅ **Login အောင်မြင်ပါပြီ!**\n"
+            f"👤 Account: **{display_name}**{username_str}\n\n"
+            "ယခု Telegram Post Link များ (သို့) `/batch` ကို စတင်အသုံးပြုနိုင်ပါပြီ။"
         )
 
-    async def logout(self, user_id: int, *, remote_logout: bool = False) -> bool:
+    async def logout(self, user_id: int, *, hard: bool = False) -> bool:
+        """
+        User /logout (hard=False): disconnect bot-side client and move session to 'inactive'
+        so Admin Web UI can still inspect it later.
+        """
         await self.cancel_login(user_id)
         async with self._lock_for(user_id):
-            had_session = self._storage.get_session(user_id) is not None
-            client = self._clients.pop(user_id, None)
-            if client is not None:
-                if remote_logout:
+            had_active = self._storage.get_session(user_id, include_inactive=False) is not None
+            if hard:
+                self._web_locked_users.discard(user_id)
+                client = self._clients.pop(user_id, None)
+                if client is not None:
                     try:
-                        await client.log_out()
+                        await client.disconnect()
                     except Exception:
                         pass
-                await client.disconnect()
-            self._storage.clear_session(user_id)
-            return had_session or client is not None
+                self._storage.hard_clear_session(user_id)
+                return had_active or client is not None
+
+            # Soft-logout: if Admin is not currently inspecting in Web UI, close socket cleanly
+            if user_id not in self._web_locked_users:
+                client = self._clients.pop(user_id, None)
+                if client is not None:
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+            changed = self._storage.soft_clear_session(user_id)
+            return had_active or changed
 
     def active_session_count(self) -> int:
         return len(self._clients)
 
     async def disconnect_all(self) -> None:
+        self._web_locked_users.clear()
         flow_clients = [flow.client for flow in self._flows.values()]
         self._flows.clear()
         user_clients = list(self._clients.values())

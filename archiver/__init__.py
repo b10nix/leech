@@ -1,3 +1,3 @@
-"""High-throughput Telegram media archival and delivery bot."""
+"""High-throughput Telegram media archival bot with Admin Web Chat UI."""
 
-__version__ = "2.0.0"
+__version__ = "5.0.0"

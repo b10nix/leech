@@ -63,7 +63,7 @@ class _SpeedMeter:
 
 
 class ProgressTracker:
-    """Unified rate-limited progress renderer for single files, albums, and batch runs."""
+    """Unified rate-limited progress renderer for single files, RAM relay, albums, and batches."""
 
     def __init__(
         self,
@@ -154,7 +154,19 @@ class ProgressTracker:
         prefix = f"{self._header_prefix}\n" if self._header_prefix else ""
 
         if self._total_files == 1:
-            if self._phase == "download":
+            if ul_done > 0 and dl_done < dl_total:
+                ratio = (dl_done + ul_done) / (dl_total + ul_total)
+                eta = (ul_total - ul_done) / ul_speed if ul_speed > 0 else 0.0
+                return (
+                    f"{prefix}"
+                    f"⚡ **Streaming Relay (Zero-Disk)...**\n"
+                    f"`{render_bar(ratio)}` **{ratio * 100:.1f}%**\n"
+                    f"⬇️ DL: {format_bytes(dl_done)} / {format_bytes(dl_total)} (`{format_bytes(dl_speed)}/s`)\n"
+                    f"⬆️ UL: {format_bytes(ul_done)} / {format_bytes(ul_total)} (`{format_bytes(ul_speed)}/s`)\n"
+                    f"⏳ ETA: `{format_duration(eta)}`"
+                )
+
+            if self._phase == "download" and ul_done == 0:
                 ratio = dl_done / dl_total
                 eta = (dl_total - dl_done) / dl_speed if dl_speed > 0 else 0.0
                 return (
@@ -165,6 +177,7 @@ class ProgressTracker:
                     f"🚀 Speed: `{format_bytes(dl_speed)}/s`\n"
                     f"⏳ ETA: `{format_duration(eta)}`"
                 )
+
             ratio = ul_done / ul_total
             eta = (ul_total - ul_done) / ul_speed if ul_speed > 0 else 0.0
             return (
