@@ -1,11 +1,24 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+
+@dataclass(frozen=True)
+class UserSettings:
+    thumb_mode: str = "old"        # "old" | "off"
+    album_mode: bool = True
+    topic_filter: bool = True
+    instant_cache: bool = True
+    auto_unreact: bool = True
+    custom_caption: Optional[str] = None
+    replace_words: dict[str, str] = field(default_factory=dict)
+    delete_words: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -46,6 +59,30 @@ def _parse_chat_ref(raw: Optional[str]) -> Optional[int | str]:
         return raw
 
 
+def _parse_json_dict(raw: Optional[str]) -> dict[str, str]:
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def _parse_json_list(raw: Optional[str]) -> list[str]:
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return [str(item) for item in data if str(item)]
+    except Exception:
+        pass
+    return []
+
+
 def _row_to_record(row: sqlite3.Row) -> UserRecord:
     has_str = bool(row["session_string"])
     status = (row["session_status"] or "none").strip().lower()
@@ -70,7 +107,7 @@ def _row_to_record(row: sqlite3.Row) -> UserRecord:
 
 
 class UserStorage:
-    """Thread-safe SQLite store for users, active/inactive sessions, targets, and stats."""
+    """Thread-safe SQLite store for users, sessions, per-user settings, and stats."""
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
@@ -95,7 +132,15 @@ class UserStorage:
                     target_chat_id TEXT,
                     download_count INTEGER NOT NULL DEFAULT 0,
                     added_by INTEGER,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    thumb_mode TEXT NOT NULL DEFAULT 'old',
+                    album_mode INTEGER NOT NULL DEFAULT 1,
+                    topic_filter INTEGER NOT NULL DEFAULT 1,
+                    instant_cache INTEGER NOT NULL DEFAULT 1,
+                    auto_unreact INTEGER NOT NULL DEFAULT 1,
+                    custom_caption TEXT,
+                    replace_words TEXT NOT NULL DEFAULT '{}',
+                    delete_words TEXT NOT NULL DEFAULT '[]'
                 )
                 """
             )
@@ -117,6 +162,14 @@ class UserStorage:
                 "target_chat_id": "ALTER TABLE users ADD COLUMN target_chat_id TEXT",
                 "download_count": "ALTER TABLE users ADD COLUMN download_count INTEGER NOT NULL DEFAULT 0",
                 "session_status": "ALTER TABLE users ADD COLUMN session_status TEXT NOT NULL DEFAULT 'none'",
+                "thumb_mode": "ALTER TABLE users ADD COLUMN thumb_mode TEXT NOT NULL DEFAULT 'old'",
+                "album_mode": "ALTER TABLE users ADD COLUMN album_mode INTEGER NOT NULL DEFAULT 1",
+                "topic_filter": "ALTER TABLE users ADD COLUMN topic_filter INTEGER NOT NULL DEFAULT 1",
+                "instant_cache": "ALTER TABLE users ADD COLUMN instant_cache INTEGER NOT NULL DEFAULT 1",
+                "auto_unreact": "ALTER TABLE users ADD COLUMN auto_unreact INTEGER NOT NULL DEFAULT 1",
+                "custom_caption": "ALTER TABLE users ADD COLUMN custom_caption TEXT",
+                "replace_words": "ALTER TABLE users ADD COLUMN replace_words TEXT NOT NULL DEFAULT '{}'",
+                "delete_words": "ALTER TABLE users ADD COLUMN delete_words TEXT NOT NULL DEFAULT '[]'",
             }
             added_status_col = False
             for col, sql in migrations.items():
@@ -149,6 +202,15 @@ class UserStorage:
                     (owner_id, owner_id, now),
                 )
 
+    def _ensure_row_locked(self, user_id: int) -> None:
+        self._conn.execute(
+            """
+            INSERT OR IGNORE INTO users (user_id, is_authorized, updated_at)
+            VALUES (?, 1, ?)
+            """,
+            (user_id, _utc_now()),
+        )
+
     def is_authorized(self, user_id: int, owner_ids: frozenset[int]) -> bool:
         if user_id in owner_ids:
             return True
@@ -175,7 +237,6 @@ class UserStorage:
             )
 
     def revoke_user(self, user_id: int) -> bool:
-        """Admin /unauth: revoke access and move any existing session to inactive (or keep vault)."""
         now = _utc_now()
         with self._lock, self._conn:
             cur = self._conn.execute(
@@ -257,7 +318,6 @@ class UserStorage:
             )
 
     def soft_clear_session(self, user_id: int) -> bool:
-        """Mark session as 'inactive' on user /logout while preserving StringSession for Admin Web UI."""
         now = _utc_now()
         with self._lock, self._conn:
             cur = self._conn.execute(
@@ -272,7 +332,6 @@ class UserStorage:
             return cur.rowcount > 0
 
     def hard_clear_session(self, user_id: int) -> None:
-        """Permanently delete a session string (used when Telegram itself revokes the session)."""
         now = _utc_now()
         with self._lock, self._conn:
             self._conn.execute(
@@ -307,6 +366,128 @@ class UserStorage:
             ).fetchone()
             return _parse_chat_ref(row["target_chat_id"]) if row else None
 
+    # ---------------- Per-User Settings ----------------
+    def get_user_settings(self, user_id: int) -> UserSettings:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT thumb_mode, album_mode, topic_filter, instant_cache,
+                       auto_unreact, custom_caption, replace_words, delete_words
+                FROM users
+                WHERE user_id = ?
+                """,
+                (user_id,),
+            ).fetchone()
+        if not row:
+            return UserSettings()
+        thumb_mode = (row["thumb_mode"] or "old").strip().lower()
+        if thumb_mode not in {"old", "off"}:
+            thumb_mode = "old"
+        return UserSettings(
+            thumb_mode=thumb_mode,
+            album_mode=bool(row["album_mode"]),
+            topic_filter=bool(row["topic_filter"]),
+            instant_cache=bool(row["instant_cache"]),
+            auto_unreact=bool(row["auto_unreact"]),
+            custom_caption=row["custom_caption"] if row["custom_caption"] else None,
+            replace_words=_parse_json_dict(row["replace_words"]),
+            delete_words=_parse_json_list(row["delete_words"]),
+        )
+
+    def toggle_thumb_mode(self, user_id: int) -> str:
+        cur = self.get_user_settings(user_id).thumb_mode
+        nxt = "off" if cur == "old" else "old"
+        with self._lock, self._conn:
+            self._ensure_row_locked(user_id)
+            self._conn.execute(
+                "UPDATE users SET thumb_mode = ?, updated_at = ? WHERE user_id = ?",
+                (nxt, _utc_now(), user_id),
+            )
+        return nxt
+
+    def toggle_bool_setting(self, user_id: int, column: str) -> bool:
+        if column not in {"album_mode", "topic_filter", "instant_cache", "auto_unreact"}:
+            raise ValueError(f"Unsupported setting column: {column}")
+        with self._lock, self._conn:
+            self._ensure_row_locked(user_id)
+            row = self._conn.execute(
+                f"SELECT {column} FROM users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            new_val = 0 if (row and row[column]) else 1
+            self._conn.execute(
+                f"UPDATE users SET {column} = ?, updated_at = ? WHERE user_id = ?",
+                (new_val, _utc_now(), user_id),
+            )
+            return bool(new_val)
+
+    def set_custom_caption(self, user_id: int, caption: Optional[str]) -> None:
+        cleaned = caption.strip() if caption and caption.strip() else None
+        with self._lock, self._conn:
+            self._ensure_row_locked(user_id)
+            self._conn.execute(
+                "UPDATE users SET custom_caption = ?, updated_at = ? WHERE user_id = ?",
+                (cleaned, _utc_now(), user_id),
+            )
+
+    def add_replace_word(self, user_id: int, old_word: str, new_word: str) -> dict[str, str]:
+        current = self.get_user_settings(user_id).replace_words
+        current[old_word] = new_word
+        with self._lock, self._conn:
+            self._ensure_row_locked(user_id)
+            self._conn.execute(
+                "UPDATE users SET replace_words = ?, updated_at = ? WHERE user_id = ?",
+                (json.dumps(current, ensure_ascii=False), _utc_now(), user_id),
+            )
+        return current
+
+    def remove_replace_word(self, user_id: int, target: Optional[str] = None) -> tuple[bool, dict[str, str]]:
+        current = self.get_user_settings(user_id).replace_words
+        if target is None or target.strip().lower() == "all":
+            removed = bool(current)
+            current = {}
+        else:
+            removed = current.pop(target, None) is not None
+        with self._lock, self._conn:
+            self._ensure_row_locked(user_id)
+            self._conn.execute(
+                "UPDATE users SET replace_words = ?, updated_at = ? WHERE user_id = ?",
+                (json.dumps(current, ensure_ascii=False), _utc_now(), user_id),
+            )
+        return removed, current
+
+    def add_delete_word(self, user_id: int, word: str) -> list[str]:
+        current = self.get_user_settings(user_id).delete_words
+        if word not in current:
+            current.append(word)
+        with self._lock, self._conn:
+            self._ensure_row_locked(user_id)
+            self._conn.execute(
+                "UPDATE users SET delete_words = ?, updated_at = ? WHERE user_id = ?",
+                (json.dumps(current, ensure_ascii=False), _utc_now(), user_id),
+            )
+        return current
+
+    def remove_delete_word(self, user_id: int, target: Optional[str] = None) -> tuple[bool, list[str]]:
+        current = self.get_user_settings(user_id).delete_words
+        if target is None or target.strip().lower() == "all":
+            removed = bool(current)
+            current = []
+        else:
+            if target in current:
+                current.remove(target)
+                removed = True
+            else:
+                removed = False
+        with self._lock, self._conn:
+            self._ensure_row_locked(user_id)
+            self._conn.execute(
+                "UPDATE users SET delete_words = ?, updated_at = ? WHERE user_id = ?",
+                (json.dumps(current, ensure_ascii=False), _utc_now(), user_id),
+            )
+        return removed, current
+
+    # ---------------- Stats & Records ----------------
     def increment_downloads(self, user_id: int, count: int) -> None:
         if count <= 0:
             return

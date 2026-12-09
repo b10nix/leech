@@ -19,6 +19,7 @@ from telethon.tl.custom.message import Message
 
 from archiver.config import Settings
 from archiver.fast_transfer import with_flood_retry
+from archiver.storage import UserSettings
 
 LOG = logging.getLogger(__name__)
 
@@ -48,6 +49,7 @@ class ParsedLink:
     message_id: int
     kind: str
     private_link_chat_id: Optional[int] = None
+    topic_id: Optional[int] = None
 
 
 @dataclass
@@ -65,18 +67,22 @@ def parse_message_link(text: str) -> Optional[ParsedLink]:
         return None
     if match.group("private_chat_id"):
         private_id = int(match.group("private_chat_id"))
+        topic_raw = match.group("private_topic_id")
         return ParsedLink(
             original=match.group(0),
             entity_ref=int(f"-100{private_id}"),
             message_id=int(match.group("private_message_id")),
             kind="private",
             private_link_chat_id=private_id,
+            topic_id=int(topic_raw) if topic_raw else None,
         )
+    topic_raw = match.group("public_topic_id")
     return ParsedLink(
         original=match.group(0),
         entity_ref=match.group("username"),
         message_id=int(match.group("public_message_id")),
         kind="public",
+        topic_id=int(topic_raw) if topic_raw else None,
     )
 
 
@@ -108,6 +114,57 @@ def is_meaningful_message(message: Message) -> bool:
     if isinstance(message, types.MessageService) or getattr(message, "action", None):
         return False
     return bool(is_downloadable_media(message) or (message.raw_text or "").strip())
+
+
+def _matches_topic(message: Message, topic_id: int) -> bool:
+    if message.id == topic_id:
+        return True
+    reply = getattr(message, "reply_to", None)
+    if not reply:
+        return False
+    top_id = getattr(reply, "reply_to_top_id", None)
+    msg_id = getattr(reply, "reply_to_msg_id", None)
+    return top_id == topic_id or (top_id is None and msg_id == topic_id)
+
+
+def apply_caption_rules(
+    raw_text: str,
+    user_settings: Optional[UserSettings],
+) -> tuple[str, bool]:
+    """
+    Apply user's Delete Words, Replace Words, and Custom Caption rules.
+    Returns (resulting_text, was_modified).
+    """
+    if user_settings is None:
+        return raw_text, False
+
+    has_rules = bool(
+        user_settings.custom_caption
+        or user_settings.replace_words
+        or user_settings.delete_words
+    )
+    if not has_rules:
+        return raw_text, False
+
+    text = raw_text or ""
+    for word in user_settings.delete_words:
+        if word:
+            text = text.replace(word, "")
+
+    for old_w, new_w in user_settings.replace_words.items():
+        if old_w:
+            text = text.replace(old_w, new_w)
+
+    text = re.sub(r"[ \t]{2,}", " ", text).strip()
+
+    if user_settings.custom_caption:
+        tpl = user_settings.custom_caption
+        if "{caption}" in tpl:
+            text = tpl.replace("{caption}", text).strip()
+        else:
+            text = tpl
+
+    return text, True
 
 
 def extract_filename(message: Message) -> str:
@@ -190,6 +247,8 @@ async def collect_batch_units(
     entity: object,
     start_id: int,
     end_id: int,
+    *,
+    topic_id: Optional[int] = None,
 ) -> list[list[Message]]:
     if end_id < start_id:
         start_id, end_id = end_id, start_id
@@ -204,8 +263,11 @@ async def collect_batch_units(
             f"fetch batch ids {chunk_ids[0]}-{chunk_ids[-1]}",
         )
         for msg in fetched:
-            if msg is not None and is_meaningful_message(msg):
-                raw_messages.append(msg)
+            if msg is None or not is_meaningful_message(msg):
+                continue
+            if topic_id is not None and not _matches_topic(msg, topic_id):
+                continue
+            raw_messages.append(msg)
 
     raw_messages.sort(key=lambda m: m.id)
 
@@ -377,13 +439,16 @@ async def send_text_only(
     bot_client: TelegramClient,
     destination: object,
     message: Message,
+    *,
+    user_settings: Optional[UserSettings] = None,
 ) -> None:
-    text = message.raw_text or "[Empty message]"
+    raw = message.raw_text or "[Empty message]"
+    text, modified = apply_caption_rules(raw, user_settings)
     await with_flood_retry(
         lambda: bot_client.send_message(
             destination,
-            text,
-            formatting_entities=message.entities or None,
+            text or "[Empty message]",
+            formatting_entities=None if modified else (message.entities or None),
         ),
         f"send text msg {message.id}",
     )
@@ -396,20 +461,26 @@ async def send_single_media(
     caption_source: Optional[Message],
     *,
     override_caption: Optional[str] = None,
+    user_settings: Optional[UserSettings] = None,
 ) -> list[Message]:
     peer = await bot_client.get_input_entity(destination)
+    overflow_text: Optional[str] = None
 
     if override_caption is not None:
         caption, entities = tg_markdown.parse(override_caption)
         if len(caption) > TELEGRAM_CAPTION_LIMIT:
             caption = caption[: TELEGRAM_CAPTION_LIMIT - 1] + "…"
             entities = None
-        overflow = False
     else:
         raw_caption = (caption_source.raw_text or "") if caption_source else ""
-        overflow = len(raw_caption) > TELEGRAM_CAPTION_LIMIT
-        caption = "" if overflow else raw_caption
-        entities = None if (overflow or not caption_source) else (caption_source.entities or None)
+        final_text, modified = apply_caption_rules(raw_caption, user_settings)
+        if len(final_text) > TELEGRAM_CAPTION_LIMIT:
+            caption = ""
+            entities = None
+            overflow_text = final_text
+        else:
+            caption = final_text
+            entities = None if (modified or not caption_source) else (caption_source.entities or None)
 
     updates = await with_flood_retry(
         lambda: bot_client(
@@ -424,8 +495,11 @@ async def send_single_media(
         f"send media msg {uploaded.message.id}",
     )
 
-    if overflow and caption_source:
-        await send_text_only(bot_client, destination, caption_source)
+    if overflow_text:
+        await with_flood_retry(
+            lambda: bot_client.send_message(destination, overflow_text),
+            f"send overflow caption msg {uploaded.message.id}",
+        )
 
     return await _extract_sent_messages(bot_client, destination, updates)
 
@@ -463,21 +537,27 @@ async def send_album_media(
     caption_source: Message,
     *,
     override_caption: Optional[str] = None,
+    user_settings: Optional[UserSettings] = None,
 ) -> list[Message]:
     peer = await bot_client.get_input_entity(destination)
     ordered = sorted(uploaded_items, key=lambda item: item.index)
+    overflow_text: Optional[str] = None
 
     if override_caption is not None:
         parsed_caption, parsed_entities = tg_markdown.parse(override_caption)
         if len(parsed_caption) > TELEGRAM_CAPTION_LIMIT:
             parsed_caption = parsed_caption[: TELEGRAM_CAPTION_LIMIT - 1] + "…"
             parsed_entities = None
-        overflow = False
     else:
         raw_caption = caption_source.raw_text or ""
-        overflow = len(raw_caption) > TELEGRAM_CAPTION_LIMIT
-        parsed_caption = "" if overflow else raw_caption
-        parsed_entities = None if overflow else (caption_source.entities or None)
+        final_text, modified = apply_caption_rules(raw_caption, user_settings)
+        if len(final_text) > TELEGRAM_CAPTION_LIMIT:
+            parsed_caption = ""
+            parsed_entities = None
+            overflow_text = final_text
+        else:
+            parsed_caption = final_text
+            parsed_entities = None if modified else (caption_source.entities or None)
 
     sent_messages: list[Message] = []
 
@@ -521,13 +601,17 @@ async def send_album_media(
                     bot_client,
                     destination,
                     uploaded,
-                    caption_source if (attach and override_caption is None and not overflow) else None,
+                    caption_source if (attach and override_caption is None and not overflow_text) else None,
                     override_caption=override_caption if attach else None,
+                    user_settings=user_settings if attach else None,
                 )
                 sent_messages.extend(msgs)
 
-    if overflow:
-        await send_text_only(bot_client, destination, caption_source)
+    if overflow_text:
+        await with_flood_retry(
+            lambda: bot_client.send_message(destination, overflow_text),
+            f"send overflow album caption msg {caption_source.id}",
+        )
 
     return sent_messages
 

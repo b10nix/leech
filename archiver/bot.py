@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import importlib.util
 import logging
 import signal
 from collections import defaultdict
 from typing import Optional, Sequence
 
-from telethon import TelegramClient, events, types, utils
-from telethon.errors import FloodWaitError, RPCError
+from telethon import Button, TelegramClient, events, functions, types, utils
+from telethon.errors import FloodWaitError, MessageNotModifiedError, RPCError
 from telethon.tl.custom.message import Message
 
 from archiver import __version__
@@ -47,7 +48,7 @@ from archiver.media import (
 )
 from archiver.native_io import is_native_io_available
 from archiver.progress import ProgressTracker
-from archiver.storage import UserStorage
+from archiver.storage import UserSettings, UserStorage
 from archiver.webui import WebUIServer
 
 LOG = logging.getLogger(__name__)
@@ -75,6 +76,7 @@ class ArchiverBot:
         self._io_semaphore = asyncio.Semaphore(settings.concurrent_io)
         self._chat_tasks: dict[int, set[asyncio.Task[None]]] = defaultdict(set)
         self._user_tasks: dict[int, set[asyncio.Task[None]]] = defaultdict(set)
+        self._pending_input: dict[int, str] = {}
         self._shutdown_event = asyncio.Event()
 
         self.bot_client = TelegramClient(
@@ -108,7 +110,6 @@ class ArchiverBot:
         return sum(1 for t in self._user_tasks.get(user_id, set()) if not t.done())
 
     async def force_kill_user(self, user_id: int, *, release_web: bool = True) -> tuple[int, bool]:
-        """Cancel all running tasks for user_id, free Semaphore slots, and disconnect client."""
         tasks = [t for t in self._user_tasks.get(user_id, set()) if not t.done()]
         for t in tasks:
             t.cancel()
@@ -131,7 +132,10 @@ class ArchiverBot:
         LOG.info("Force-killed user %s (tasks=%s, released_web=%s)", user_id, len(tasks), was_web)
         return len(tasks), was_web
 
-    async def _sync_sender_profile(self, event: events.NewMessage.Event) -> tuple[str, Optional[str]]:
+    async def _sync_sender_profile(
+        self,
+        event: events.NewMessage.Event | events.CallbackQuery.Event,
+    ) -> tuple[str, Optional[str]]:
         user_id = event.sender_id
         assert user_id is not None
 
@@ -149,50 +153,437 @@ class ArchiverBot:
         final_user = username or (rec.username if rec else None)
         return final_name, final_user
 
-    def _user_menu_text(self) -> str:
-        return (
-            f"🤖 **Telegram Media Archiver (v{__version__})**\n"
-            "Restricted Channel / Group များမှ Video, Photo နှင့် Album များကို အမြန်ဆုံး ဒေါင်းလုဒ်ဆွဲပေးနိုင်ပါသည်။\n\n"
-            "📌 **အသုံးပြုနိုင်သော Command များနှင့် နမူနာများ**\n\n"
-            "1️⃣ **အကောင့် ချိတ်ဆက်ရန် (`/login`)**\n"
-            "• **ဖုန်းနံပါတ် + OTP ဖြင့် ဝင်ရန်:** `/login` နှိပ်ပါ → `+959123456789` ပို့ပါ → OTP ကို Space ခြားပြီး `1 2 3 4 5` ပို့ပါ\n"
-            "• **StringSession ဖြင့် တန်းဝင်ရန်:** `/login <string_session>`\n"
-            "• မိမိ Session String ပြန်ထုတ်ရန်: `/export_session`\n\n"
-            "2️⃣ **အကောင့် ပြန်ထွက်ရန် (`/logout`)**\n"
-            "• သိမ်းထားသော Login Session ကို ဖျက်ပြီး ပြန်ထွက်ရန်\n"
-            "• နမူနာ: `/logout`\n\n"
-            "3️⃣ **ဖိုင် / ဗီဒီယို / Album တစ်ခုချင်း ဒေါင်းရန်**\n"
-            "• Telegram Post Link ကို တိုက်ရိုက် Copy ကူးပြီး ပို့ပေးရုံပါပဲ\n"
-            "• နမူနာ (Public): `https://t.me/channelname/123`\n"
-            "• နမူနာ (Private): `https://t.me/c/1880765707/81270`\n\n"
-            "4️⃣ **Post အများအပြား ဆက်တိုက် ဒေါင်းရန် (`/batch`)**\n"
-            "• နမူနာ (Link မှ Link ထိ): `/batch https://t.me/c/1880765707/100 https://t.me/c/1880765707/120`\n"
-            "• နမူနာ (အရေအတွက်ဖြင့်): `/batch https://t.me/c/1880765707/100 15`\n\n"
-            "5️⃣ **ပို့မည့် Channel သတ်မှတ်ရန် (`/setchannel`)**\n"
-            "• နမူနာ: `/setchannel -1001234567890` (သို့) `/setchannel @my_channel`\n"
-            "• ပြန်ပိတ်ရန်: `/setchannel off`\n\n"
-            "6️⃣ **အခြေအနေ စစ်ရန် နှင့် ရပ်တန့်ရန်**\n"
-            "• `/status` — မိမိ Login အခြေအနေ၊ Target Channel နှင့် ဒေါင်းထားသည့် အရေအတွက် စစ်ရန်\n"
-            "• `/cancel` — လက်ရှိ ဒေါင်းနေသော လုပ်ငန်းစဉ်များကို ရပ်တန့်ရန်"
+    # ---------------- English User Menus & Inline Keyboards ----------------
+    def _build_start_view(self, user_id: int, first_name: str) -> tuple[str, list[list[Button]]]:
+        safe_name = html.escape(first_name.strip() or "there")
+        mention = f'<a href="tg://user?id={user_id}">{safe_name}</a>'
+        text = (
+            f"<b>Hi {mention}!</b> 👋\n\n"
+            f"I can save messages and media from <b>restricted</b> channels for you. 📥\n\n"
+            f"🔹 <b>Public Channel / Group:</b> Send me the message link directly.\n"
+            f"🔹 <b>Private Channel / Group:</b> Make sure your account has joined that chat, "
+            f"then /login your Telegram account and send the link.\n\n"
+            f"<blockquote>Tip: Use /batch &lt;start_link&gt; &lt;end_link_or_count&gt; for bulk downloads.</blockquote>"
         )
+        buttons = [
+            [
+                Button.inline("Help", b"menu:help"),
+                Button.inline("Settings", b"menu:settings"),
+            ]
+        ]
+        return text, buttons
+
+    def _build_help_view(self) -> tuple[str, list[list[Button]]]:
+        text = (
+            "<b>📖 How to Use</b>\n\n"
+            "<b>1. Connect Account</b>\n"
+            "• <code>/login</code> — Sign in with phone + OTP or paste a Telethon StringSession\n"
+            "• <code>/logout</code> — Disconnect your account\n"
+            "• <code>/export_session</code> — Copy your saved StringSession\n\n"
+            "<b>2. Save Single Post or Album</b>\n"
+            "• Just send any Telegram post link directly:\n"
+            "  <code>https://t.me/channelname/123</code>\n"
+            "  <code>https://t.me/c/1880765707/81270</code>\n\n"
+            "<b>3. Bulk Save (/batch)</b>\n"
+            "• Range: <code>/batch &lt;start_link&gt; &lt;end_link&gt;</code>\n"
+            "• Count: <code>/batch &lt;start_link&gt; 15</code>\n\n"
+            "<b>4. Other Commands</b>\n"
+            "• <code>/settings</code> — Open customization panel\n"
+            "• <code>/setchannel &lt;id|@user|off&gt;</code> — Set Dump Chat\n"
+            "• <code>/status</code> — Check login &amp; active jobs\n"
+            "• <code>/cancel</code> — Cancel ongoing transfers"
+        )
+        buttons = [
+            [
+                Button.inline("Settings", b"menu:settings"),
+                Button.inline("Back", b"menu:home"),
+            ]
+        ]
+        return text, buttons
+
+    def _build_settings_view(self, user_id: int) -> tuple[str, list[list[Button]]]:
+        us = self.storage.get_user_settings(user_id)
+        thumb_label = "Old" if us.thumb_mode == "old" else "Off"
+        album_label = "On" if us.album_mode else "Off"
+        topic_label = "On" if us.topic_filter else "Off"
+        cache_label = "On" if us.instant_cache else "Off"
+        unreact_label = "On" if us.auto_unreact else "Off"
+
+        text = "<b>Customize your settings to fit your needs.</b>"
+        buttons = [
+            [
+                Button.inline("Login", b"set:login"),
+                Button.inline("Logout", b"set:logout"),
+            ],
+            [
+                Button.inline(f"Thumb Mode: {thumb_label}", b"set:thumb"),
+            ],
+            [
+                Button.inline(f"Album Mode: {album_label}", b"set:album"),
+                Button.inline(f"Topic Filter: {topic_label}", b"set:topic"),
+            ],
+            [
+                Button.inline(f"⚡ Instant Cache: {cache_label}", b"set:cache"),
+                Button.inline(f"Auto Unreact: {unreact_label}", b"set:unreact"),
+            ],
+            [
+                Button.inline("Set Dump Chat", b"set:dump"),
+            ],
+            [
+                Button.inline("Add Caption", b"set:add_caption"),
+                Button.inline("Remove Caption", b"set:rem_caption"),
+            ],
+            [
+                Button.inline("Add Replace Word", b"set:add_replace"),
+                Button.inline("Remove Replace Word", b"set:rem_replace"),
+            ],
+            [
+                Button.inline("Add Delete Word", b"set:add_delete"),
+                Button.inline("Remove Delete Word", b"set:rem_delete"),
+            ],
+            [
+                Button.inline("Back", b"menu:home"),
+            ],
+        ]
+        return text, buttons
+
+    async def _set_reaction(self, chat_id: int, msg_id: int, emoji: Optional[str]) -> None:
+        try:
+            peer = await self.bot_client.get_input_entity(chat_id)
+            reaction = [types.ReactionEmoji(emoticon=emoji)] if emoji else []
+            await self.bot_client(
+                functions.messages.SendReactionRequest(
+                    peer=peer,
+                    msg_id=msg_id,
+                    reaction=reaction,
+                )
+            )
+        except Exception:
+            pass
+
+    async def _apply_dump_chat(self, user_id: int, arg: str) -> str:
+        if arg.lower() in {"off", "reset", "clear", "none", "disable"}:
+            self.storage.set_target_chat(user_id, None)
+            return "✅ Dump Chat cleared. Files will be delivered directly to this chat."
+
+        target_ref = _parse_chat_target(arg)
+        try:
+            entity = await self.bot_client.get_entity(target_ref)
+            probe = await self.bot_client.send_message(
+                entity,
+                "✅ **Dump Chat Connected!** Saved media will be forwarded here.",
+            )
+            await probe.delete()
+        except Exception as exc:
+            return (
+                "❌ Could not send a message to that chat.\n"
+                "Make sure the bot is added as an **Admin (Post Messages)** in that channel/group.\n"
+                f"Details: `{exc}`"
+            )
+
+        resolved_id = utils.get_peer_id(entity)
+        title = getattr(entity, "title", None) or str(resolved_id)
+        self.storage.set_target_chat(user_id, resolved_id)
+        return f"✅ **Dump Chat Updated!**\n📢 **Chat:** {title} (`{resolved_id}`)"
+
+    async def _handle_pending_settings_input(self, event: events.NewMessage.Event) -> None:
+        user_id = event.sender_id
+        assert user_id is not None
+        action = self._pending_input.pop(user_id, None)
+        if not action:
+            return
+
+        text = (event.raw_text or "").strip()
+
+        if action == "dump":
+            # Support forwarding a channel post directly as Dump Chat
+            if not text and getattr(event.message, "fwd_from", None):
+                from_id = getattr(event.message.fwd_from, "from_id", None)
+                if isinstance(from_id, types.PeerChannel):
+                    text = f"-100{from_id.channel_id}"
+            elif getattr(event.message, "fwd_from", None):
+                from_id = getattr(event.message.fwd_from, "from_id", None)
+                if isinstance(from_id, types.PeerChannel):
+                    text = f"-100{from_id.channel_id}"
+            if not text:
+                await event.reply("❌ Please send a valid channel ID (`-100...`), `@username`, or `off`.")
+                return
+            reply_msg = await self._apply_dump_chat(user_id, text)
+            await event.reply(reply_msg)
+            return
+
+        if action == "add_caption":
+            self.storage.set_custom_caption(user_id, text)
+            await event.reply(
+                f"✅ **Custom Caption Saved!**\n\n`{text}`\n\n"
+                "_(Use `{caption}` inside your text if you want to keep the original caption.)_"
+            )
+            return
+
+        if action == "add_replace":
+            sep = "->" if "->" in text else ("|" if "|" in text else None)
+            if not sep:
+                self._pending_input[user_id] = "add_replace"
+                await event.reply(
+                    "❌ Invalid format. Use `old_word -> new_word` or `old_word | new_word`.\n"
+                    "Send `/cancel` to abort."
+                )
+                return
+            old_w, new_w = text.split(sep, 1)
+            old_w = old_w.strip()
+            new_w = new_w.strip()
+            if not old_w:
+                self._pending_input[user_id] = "add_replace"
+                await event.reply("❌ The word to replace cannot be empty. Send `/cancel` to abort.")
+                return
+            rules = self.storage.add_replace_word(user_id, old_w, new_w)
+            await event.reply(
+                f"✅ Added replace rule: `{old_w}` → `{new_w}`\n"
+                f"Total replace rules: `{len(rules)}`"
+            )
+            return
+
+        if action == "rem_replace":
+            removed, rules = self.storage.remove_replace_word(user_id, text)
+            if removed:
+                await event.reply(f"✅ Removed replace rule (`{text}`). Remaining: `{len(rules)}`")
+            else:
+                await event.reply(f"ℹ️ Replace rule `{text}` was not found.")
+            return
+
+        if action == "add_delete":
+            words = self.storage.add_delete_word(user_id, text)
+            await event.reply(
+                f"✅ Added delete word: `{text}`\n"
+                f"Total delete words: `{len(words)}`"
+            )
+            return
+
+        if action == "rem_delete":
+            removed, words = self.storage.remove_delete_word(user_id, text)
+            if removed:
+                await event.reply(f"✅ Removed delete word (`{text}`). Remaining: `{len(words)}`")
+            else:
+                await event.reply(f"ℹ️ Delete word `{text}` was not found.")
+            return
 
     def _register_handlers(self) -> None:
-        # ---------------- Start / Help Menu ----------------
-        @self.bot_client.on(events.NewMessage(incoming=True, pattern=r"^/(start|help)\b"))
+        # ---------------- Start / Help / Settings (English User UI) ----------------
+        @self.bot_client.on(events.NewMessage(incoming=True, pattern=r"^/start\b"))
         async def on_start(event: events.NewMessage.Event) -> None:
-            if not self._is_authorized(event.sender_id):
+            if not self._is_authorized(event.sender_id) or not event.sender_id:
                 await event.reply(
-                    "🚫 **Access Denied (အသုံးပြုခွင့် မရှိပါ)**\n\n"
-                    "သင်သည် ဤ Bot ကို အသုံးပြုခွင့် မရရှိသေးပါ။\n"
-                    "အသုံးပြုခွင့် ရရှိရန် အောက်ပါ User ID ကို Admin ထံ ပေးပို့ပါ-\n\n"
+                    "🚫 **Access Denied**\n\n"
+                    "You are not authorized to use this bot yet.\n"
+                    "Please send your User ID below to the admin to request access:\n\n"
                     f"🆔 Your User ID: `{event.sender_id}`"
                 )
                 return
 
-            await self._sync_sender_profile(event)
-            await event.reply(self._user_menu_text())
+            self._pending_input.pop(event.sender_id, None)
+            full_name, _ = await self._sync_sender_profile(event)
+            first_name = full_name.split()[0] if full_name else "there"
+            text, buttons = self._build_start_view(event.sender_id, first_name)
+            await event.reply(text, parse_mode="html", buttons=buttons, link_preview=False)
 
-        # ---------------- Admin Control Panel ----------------
+        @self.bot_client.on(events.NewMessage(incoming=True, pattern=r"^/help\b"))
+        async def on_help(event: events.NewMessage.Event) -> None:
+            if not self._is_authorized(event.sender_id) or not event.sender_id:
+                await event.reply("🚫 Access Denied.")
+                return
+            text, buttons = self._build_help_view()
+            await event.reply(text, parse_mode="html", buttons=buttons, link_preview=False)
+
+        @self.bot_client.on(events.NewMessage(incoming=True, pattern=r"^/settings\b"))
+        async def on_settings_cmd(event: events.NewMessage.Event) -> None:
+            if not self._is_authorized(event.sender_id) or not event.sender_id:
+                await event.reply("🚫 Access Denied.")
+                return
+            text, buttons = self._build_settings_view(event.sender_id)
+            await event.reply(text, parse_mode="html", buttons=buttons, link_preview=False)
+
+        # ---------------- Inline Menu Callback Handler ----------------
+        @self.bot_client.on(events.CallbackQuery())
+        async def on_callback(event: events.CallbackQuery.Event) -> None:
+            user_id = event.sender_id
+            if not self._is_authorized(user_id) or not user_id:
+                await event.answer("🚫 Access Denied.", alert=True)
+                return
+
+            data = (event.data or b"").decode("utf-8", errors="ignore")
+
+            async def _safe_edit(text: str, buttons: list[list[Button]]) -> None:
+                try:
+                    await event.edit(text, parse_mode="html", buttons=buttons, link_preview=False)
+                except MessageNotModifiedError:
+                    pass
+
+            if data == "menu:home":
+                self._pending_input.pop(user_id, None)
+                full_name, _ = await self._sync_sender_profile(event)
+                first_name = full_name.split()[0] if full_name else "there"
+                text, buttons = self._build_start_view(user_id, first_name)
+                await _safe_edit(text, buttons)
+                await event.answer()
+                return
+
+            if data == "menu:help":
+                text, buttons = self._build_help_view()
+                await _safe_edit(text, buttons)
+                await event.answer()
+                return
+
+            if data == "menu:settings":
+                self._pending_input.pop(user_id, None)
+                text, buttons = self._build_settings_view(user_id)
+                await _safe_edit(text, buttons)
+                await event.answer()
+                return
+
+            if data == "set:login":
+                await event.answer("Starting login...")
+                await self.sessions.start_login(event)
+                return
+
+            if data == "set:logout":
+                removed = await self.sessions.logout(user_id, hard=False)
+                if removed:
+                    await event.answer("✅ Logged out and cleared your session.", alert=True)
+                else:
+                    await event.answer("ℹ️ You are not currently logged in.", alert=True)
+                return
+
+            if data == "set:thumb":
+                nxt = self.storage.toggle_thumb_mode(user_id)
+                text, buttons = self._build_settings_view(user_id)
+                await _safe_edit(text, buttons)
+                await event.answer(f"Thumb Mode: {'Old' if nxt == 'old' else 'Off'}")
+                return
+
+            if data == "set:album":
+                val = self.storage.toggle_bool_setting(user_id, "album_mode")
+                text, buttons = self._build_settings_view(user_id)
+                await _safe_edit(text, buttons)
+                await event.answer(f"Album Mode: {'On' if val else 'Off'}")
+                return
+
+            if data == "set:topic":
+                val = self.storage.toggle_bool_setting(user_id, "topic_filter")
+                text, buttons = self._build_settings_view(user_id)
+                await _safe_edit(text, buttons)
+                await event.answer(f"Topic Filter: {'On' if val else 'Off'}")
+                return
+
+            if data == "set:cache":
+                val = self.storage.toggle_bool_setting(user_id, "instant_cache")
+                text, buttons = self._build_settings_view(user_id)
+                await _safe_edit(text, buttons)
+                await event.answer(f"Instant Cache: {'On' if val else 'Off'}")
+                return
+
+            if data == "set:unreact":
+                val = self.storage.toggle_bool_setting(user_id, "auto_unreact")
+                text, buttons = self._build_settings_view(user_id)
+                await _safe_edit(text, buttons)
+                await event.answer(f"Auto Unreact: {'On' if val else 'Off'}")
+                return
+
+            if data == "set:dump":
+                current = self.storage.get_target_chat(user_id)
+                self._pending_input[user_id] = "dump"
+                await event.answer()
+                await event.respond(
+                    "📢 **Set Dump Chat**\n\n"
+                    f"• Current Dump Chat: `{current or 'Not set (this chat)'}`\n\n"
+                    "Send your **Channel ID** (`-1001234567890`), **@username**, "
+                    "or **forward a message** from your channel.\n"
+                    "Send `off` to clear Dump Chat, or `/cancel` to abort."
+                )
+                return
+
+            if data == "set:add_caption":
+                cur = self.storage.get_user_settings(user_id).custom_caption
+                self._pending_input[user_id] = "add_caption"
+                await event.answer()
+                await event.respond(
+                    "📝 **Add Custom Caption**\n\n"
+                    f"• Current Caption: `{cur or 'None'}`\n\n"
+                    "Send the custom caption text you want to apply to saved media.\n"
+                    "Use `{caption}` if you want to keep the original caption too.\n"
+                    "Send `/cancel` to abort."
+                )
+                return
+
+            if data == "set:rem_caption":
+                cur = self.storage.get_user_settings(user_id).custom_caption
+                self.storage.set_custom_caption(user_id, None)
+                if cur:
+                    await event.answer("✅ Custom caption removed.", alert=True)
+                else:
+                    await event.answer("ℹ️ No custom caption is set.", alert=True)
+                return
+
+            if data == "set:add_replace":
+                rules = self.storage.get_user_settings(user_id).replace_words
+                self._pending_input[user_id] = "add_replace"
+                existing = "\n".join(f"• `{k}` → `{v}`" for k, v in rules.items()) or "_None_"
+                await event.answer()
+                await event.respond(
+                    "🔁 **Add Replace Word**\n\n"
+                    f"Current rules:\n{existing}\n\n"
+                    "Send a rule in this format: `old_word -> new_word`\n"
+                    "Send `/cancel` to abort."
+                )
+                return
+
+            if data == "set:rem_replace":
+                rules = self.storage.get_user_settings(user_id).replace_words
+                if not rules:
+                    await event.answer("ℹ️ No replace words saved.", alert=True)
+                    return
+                self._pending_input[user_id] = "rem_replace"
+                existing = "\n".join(f"• `{k}` → `{v}`" for k, v in rules.items())
+                await event.answer()
+                await event.respond(
+                    "🗑 **Remove Replace Word**\n\n"
+                    f"Current rules:\n{existing}\n\n"
+                    "Send the exact `old_word` to remove, or send `all` to clear all rules.\n"
+                    "Send `/cancel` to abort."
+                )
+                return
+
+            if data == "set:add_delete":
+                words = self.storage.get_user_settings(user_id).delete_words
+                self._pending_input[user_id] = "add_delete"
+                existing = ", ".join(f"`{w}`" for w in words) or "_None_"
+                await event.answer()
+                await event.respond(
+                    "✂️ **Add Delete Word**\n\n"
+                    f"Current delete words: {existing}\n\n"
+                    "Send the word or tag you want automatically removed from captions.\n"
+                    "Send `/cancel` to abort."
+                )
+                return
+
+            if data == "set:rem_delete":
+                words = self.storage.get_user_settings(user_id).delete_words
+                if not words:
+                    await event.answer("ℹ️ No delete words saved.", alert=True)
+                    return
+                self._pending_input[user_id] = "rem_delete"
+                existing = ", ".join(f"`{w}`" for w in words)
+                await event.answer()
+                await event.respond(
+                    "🗑 **Remove Delete Word**\n\n"
+                    f"Current delete words: {existing}\n\n"
+                    "Send the exact word to remove, or send `all` to clear all delete words.\n"
+                    "Send `/cancel` to abort."
+                )
+                return
+
+            await event.answer()
+
+        # ---------------- Admin Control Panel (Burmese — Unchanged) ----------------
         @self.bot_client.on(events.NewMessage(incoming=True, pattern=r"^/admin\b"))
         async def on_admin_help(event: events.NewMessage.Event) -> None:
             if not self._is_owner(event.sender_id):
@@ -215,7 +606,7 @@ class ArchiverBot:
                 f"🌐 **Web UI Port:** `{self.settings.web_port}` (`{'ON' if self.settings.web_enabled else 'OFF'}`)"
             )
 
-        # ---------------- Admin-Only Web UI Commands ----------------
+        # ---------------- Admin-Only Web UI Commands (Unchanged) ----------------
         @self.bot_client.on(events.NewMessage(incoming=True, pattern=r"^/(?:webui|web)\b"))
         async def on_webui(event: events.NewMessage.Event) -> None:
             if not self._is_owner(event.sender_id) or not event.sender_id:
@@ -273,7 +664,7 @@ class ArchiverBot:
                 "• Session socket disconnected cleanly."
             )
 
-        # ---------------- Account Login / Session / Logout ----------------
+        # ---------------- Account Login / Session / Logout (English User Side) ----------------
         @self.bot_client.on(events.NewMessage(incoming=True, pattern=r"^/(?:login|session)(?:\s+(.+))?\s*$"))
         async def on_login(event: events.NewMessage.Event) -> None:
             if not self._is_authorized(event.sender_id):
@@ -295,9 +686,9 @@ class ArchiverBot:
         @self.bot_client.on(events.NewMessage(incoming=True, pattern=r"^/cancel_login\b"))
         async def on_cancel_login(event: events.NewMessage.Event) -> None:
             if event.sender_id and await self.sessions.cancel_login(event.sender_id):
-                await event.reply("🛑 Login လုပ်ငန်းစဉ်ကို ပယ်ဖျက်လိုက်ပါပြီ။")
+                await event.reply("🛑 Login cancelled.")
             else:
-                await event.reply("ℹ️ လက်ရှိ Login ဝင်နေခြင်း မရှိပါ။")
+                await event.reply("ℹ️ No active login flow.")
 
         @self.bot_client.on(events.NewMessage(incoming=True, pattern=r"^/logout\b"))
         async def on_logout(event: events.NewMessage.Event) -> None:
@@ -306,11 +697,11 @@ class ArchiverBot:
                 return
             removed = await self.sessions.logout(event.sender_id, hard=False)
             if removed:
-                await event.reply("✅ Account Logout လုပ်ပြီး Session ကို ဖျက်လိုက်ပါပြီ။")
+                await event.reply("✅ Logged out and cleared your saved session.")
             else:
-                await event.reply("ℹ️ သင်သည် လက်ရှိ Login ဝင်ထားခြင်း မရှိပါ။")
+                await event.reply("ℹ️ You are not currently logged in.")
 
-        # ---------------- User Target Channel (/setchannel) ----------------
+        # ---------------- User Dump Chat (/setchannel) — English ----------------
         @self.bot_client.on(events.NewMessage(incoming=True, pattern=r"^/setchannel(?:\s+(.+))?\s*$"))
         async def on_set_channel(event: events.NewMessage.Event) -> None:
             if not self._is_authorized(event.sender_id) or not event.sender_id:
@@ -329,45 +720,19 @@ class ArchiverBot:
             if not arg:
                 current = self.storage.get_target_chat(event.sender_id)
                 await event.reply(
-                    "📢 **Target Channel သတ်မှတ်နည်း**\n\n"
-                    f"• လက်ရှိ သတ်မှတ်ထားသော Channel: `{current or 'မရှိသေးပါ (DM ထဲသို့သာ ပို့မည်)'}`\n\n"
-                    "**အသုံးပြုပုံ နမူနာ:**\n"
+                    "📢 **Dump Chat Settings**\n\n"
+                    f"• Current Dump Chat: `{current or 'Not set (this chat)'}`\n\n"
+                    "**Usage:**\n"
                     "• `/setchannel -1001234567890`\n"
                     "• `/setchannel @your_channel`\n"
-                    "• ပြန်ပိတ်ရန်: `/setchannel off`"
+                    "• `/setchannel off` — Reset to this chat"
                 )
                 return
 
-            if arg.lower() in {"off", "reset", "clear", "none", "disable"}:
-                self.storage.set_target_chat(event.sender_id, None)
-                await event.reply("✅ Target Channel ကို ပိတ်လိုက်ပါပြီ။ ဖိုင်များကို ဤ Chat ထဲသို့သာ ပြန်ပို့ပါမည်။")
-                return
+            reply_msg = await self._apply_dump_chat(event.sender_id, arg)
+            await event.reply(reply_msg)
 
-            target_ref = _parse_chat_target(arg)
-            try:
-                entity = await self.bot_client.get_entity(target_ref)
-                probe = await self.bot_client.send_message(
-                    entity,
-                    "✅ **Archive Target Connected!** ဒေါင်းလုဒ်ဆွဲသော ဖိုင်များကို ဤနေရာသို့ ပို့ပေးပါမည်။",
-                )
-                await probe.delete()
-            except Exception as exc:
-                await event.reply(
-                    "❌ ထို Channel/Group သို့ Bot က စာပို့၍ မရပါ။\n"
-                    "Bot ကို ထို Channel ထဲတွင် **Admin (Post Messages ခွင့်ပြုချက်)** အရင်ပေးပြီးမှ ပြန်စမ်းပါ။\n"
-                    f"အသေးစိတ်: `{exc}`"
-                )
-                return
-
-            resolved_id = utils.get_peer_id(entity)
-            title = getattr(entity, "title", None) or str(resolved_id)
-            self.storage.set_target_chat(event.sender_id, resolved_id)
-            await event.reply(
-                f"✅ Target Channel သတ်မှတ်ပြီးပါပြီ!\n"
-                f"📢 **Channel:** {title} (`{resolved_id}`)"
-            )
-
-        # ---------------- Admin Log Channel (/setlog) ----------------
+        # ---------------- Admin Log Channel (/setlog) — Unchanged ----------------
         @self.bot_client.on(events.NewMessage(incoming=True, pattern=r"^/setlog(?:\s+(.+))?\s*$"))
         async def on_set_log(event: events.NewMessage.Event) -> None:
             if not self._is_owner(event.sender_id):
@@ -401,7 +766,7 @@ class ArchiverBot:
             self.storage.set_log_channel_override(resolved_id)
             await event.reply(f"✅ Admin Log Channel ကို `{resolved_id}` သို့ ပြောင်းလဲသတ်မှတ်ပြီးပါပြီ။")
 
-        # ---------------- Admin Multi-User Management ----------------
+        # ---------------- Admin Multi-User Management (Unchanged) ----------------
         @self.bot_client.on(events.NewMessage(incoming=True, pattern=r"^/auth(?:\s+(\d+))?\s*$"))
         async def on_auth(event: events.NewMessage.Event) -> None:
             if not self._is_owner(event.sender_id):
@@ -484,7 +849,7 @@ class ArchiverBot:
             lines = [
                 f"📊 **System Status (v{__version__})**",
                 f"• Account Session: `{'Logged in ✅' if logged_in else 'Not logged in (/login)'}`",
-                f"• Target Channel: `{target_ch or 'Current Chat (DM)'}`",
+                f"• Dump Chat: `{target_ch or 'Current Chat (DM)'}`",
                 f"• Your Downloads: `{my_downloads}` file(s)",
                 f"• Active Jobs (this chat / total): `{chat_active}` / `{total_active}`",
                 f"• Safety Limits: `Semaphore={self.settings.concurrent_io}` | `Buffer={self.settings.buffer_maxsize}`",
@@ -541,15 +906,18 @@ class ArchiverBot:
             if not self._is_authorized(event.sender_id):
                 await event.reply("🚫 Access Denied.")
                 return
+            if event.sender_id and self._pending_input.pop(event.sender_id, None):
+                await event.reply("🛑 Cancelled settings input.")
+                return
             tasks = list(self._chat_tasks.get(event.chat_id, set()))
             if not tasks:
-                await event.reply("ℹ️ လက်ရှိ ရပ်တန့်စရာ Download မရှိပါ။")
+                await event.reply("ℹ️ No active transfers to cancel in this chat.")
                 return
             for task in tasks:
                 task.cancel()
-            await event.reply(f"🛑 လက်ရှိ လုပ်ဆောင်နေသော `{len(tasks)}` ခုကို ရပ်တန့်နေပါသည်...")
+            await event.reply(f"🛑 Cancelling `{len(tasks)}` active transfer(s)...")
 
-        # ---------------- Batch Command ----------------
+        # ---------------- Batch Command (English User Side) ----------------
         @self.bot_client.on(events.NewMessage(incoming=True, pattern=r"^/batch\b"))
         async def on_batch(event: events.NewMessage.Event) -> None:
             if not self._is_authorized(event.sender_id) or not event.sender_id:
@@ -559,10 +927,10 @@ class ArchiverBot:
             parts = (event.raw_text or "").split()
             if len(parts) < 3:
                 await event.reply(
-                    "**Batch အသုံးပြုနည်း နမူနာ:**\n"
+                    "**Batch Usage:**\n"
                     "• `/batch <start_link> <end_link>`\n"
                     "• `/batch <start_link> <count>`\n\n"
-                    "**နမူနာ:**\n"
+                    "**Examples:**\n"
                     "`/batch https://t.me/c/1880765707/100 https://t.me/c/1880765707/120`\n"
                     "`/batch https://t.me/c/1880765707/100 15`"
                 )
@@ -570,23 +938,23 @@ class ArchiverBot:
 
             start_parsed = parse_message_link(parts[1])
             if not start_parsed:
-                await event.reply("❌ ပထမ Link မှားယွင်းနေပါသည်။ Telegram Message Link ထည့်ပါ။")
+                await event.reply("❌ The first argument must be a valid Telegram message link.")
                 return
 
             end_arg = parts[2]
             if end_arg.isdigit():
                 count = int(end_arg)
                 if count < 1:
-                    await event.reply("❌ အရေအတွက်သည် အနည်းဆုံး 1 ဖြစ်ရပါမည်။")
+                    await event.reply("❌ Count must be at least 1.")
                     return
                 end_id = start_parsed.message_id + count - 1
             else:
                 end_parsed = parse_message_link(end_arg)
                 if not end_parsed:
-                    await event.reply("❌ ဒုတိယနေရာတွင် End Link သို့မဟုတ် အရေအတွက် ဂဏန်းထည့်ပါ။")
+                    await event.reply("❌ The second argument must be an end message link or a number.")
                     return
                 if end_parsed.entity_ref != start_parsed.entity_ref:
-                    await event.reply("❌ Start Link နှင့် End Link သည် Channel/Group တစ်ခုတည်းမှ ဖြစ်ရပါမည်။")
+                    await event.reply("❌ Start link and end link must be from the same chat or channel.")
                     return
                 end_id = end_parsed.message_id
 
@@ -596,7 +964,7 @@ class ArchiverBot:
 
             if span > self.settings.max_batch_size:
                 await event.reply(
-                    f"❌ တစ်ကြိမ်လျှင် အများဆုံး `{self.settings.max_batch_size}` ခုအထိသာ ဆွဲနိုင်ပါသည် (ယခု `{span}` ခု ဖြစ်နေပါသည်)။"
+                    f"❌ Batch span (`{span}` messages) exceeds the limit of `{self.settings.max_batch_size}`."
                 )
                 return
 
@@ -606,25 +974,31 @@ class ArchiverBot:
             )
             self._track_task(event.chat_id, event.sender_id, task)
 
-        # ---------------- Catch-All: Login Input & Single Links ----------------
+        # ---------------- Catch-All: Login, Settings Input & Single Links ----------------
         @self.bot_client.on(events.NewMessage(incoming=True))
         async def on_message(event: events.NewMessage.Event) -> None:
-            text = (event.raw_text or "").strip()
-            if not text or not event.sender_id:
+            if not event.sender_id:
                 return
+            text = (event.raw_text or "").strip()
 
             if self.sessions.has_active_login(event.sender_id):
-                if text.startswith("/cancel_login"):
+                if text.startswith("/cancel_login") or text.startswith("/cancel"):
                     return
                 await self.sessions.handle_login_input(event)
                 return
 
-            if text.startswith("/"):
+            if event.sender_id in self._pending_input:
+                if text.startswith("/"):
+                    return
+                await self._handle_pending_settings_input(event)
+                return
+
+            if not text or text.startswith("/"):
                 return
 
             if not self._is_authorized(event.sender_id):
                 await event.reply(
-                    "🚫 **Access Denied (အသုံးပြုခွင့် မရှိပါ)**\n"
+                    "🚫 **Access Denied**\n"
                     f"🆔 Your User ID: `{event.sender_id}`"
                 )
                 return
@@ -632,7 +1006,7 @@ class ArchiverBot:
             parsed = parse_message_link(text)
             if not parsed:
                 await event.reply(
-                    "ℹ️ Telegram Post Link ပို့ပါ (သို့) အသုံးပြုနည်းကြည့်ရန် `/start` ကို နှိပ်ပါ။"
+                    "ℹ️ Send a Telegram message link, `/batch`, or tap `/start` for the menu."
                 )
                 return
 
@@ -649,8 +1023,10 @@ class ArchiverBot:
         message: Message,
         user_client: TelegramClient,
         tracker: ProgressTracker,
+        user_settings: UserSettings,
     ) -> UploadedMedia:
         file_name = extract_filename(message)
+        want_thumb = user_settings.thumb_mode != "off"
 
         async def on_dl(current: int, total: int) -> None:
             await tracker.update_download(index, current, total)
@@ -658,9 +1034,15 @@ class ArchiverBot:
         async def on_ul(current: int, total: int) -> None:
             await tracker.update_upload(index, current, total)
 
+        async def _maybe_thumb() -> Optional[types.TypeInputFile]:
+            if not want_thumb:
+                return None
+            return await transfer_thumbnail(message, user_client, self.bot_client)
+
         async with self._io_semaphore:
             can_relay = (
                 self.settings.enable_ram_relay
+                and user_settings.instant_cache
                 and message.document is not None
                 and (message.document.size or 0) > BIG_FILE_THRESHOLD
             )
@@ -677,7 +1059,7 @@ class ArchiverBot:
                             dl_progress_cb=on_dl,
                             ul_progress_cb=on_ul,
                         ),
-                        transfer_thumbnail(message, user_client, self.bot_client),
+                        _maybe_thumb(),
                     )
                     await tracker.mark_item_done(index)
                     return UploadedMedia(
@@ -718,7 +1100,7 @@ class ArchiverBot:
                         min_parallel_bytes=self.settings.min_parallel_size_bytes,
                         progress_cb=on_ul,
                     ),
-                    transfer_thumbnail(message, user_client, self.bot_client),
+                    _maybe_thumb(),
                 )
 
                 await tracker.mark_item_done(index)
@@ -738,10 +1120,11 @@ class ArchiverBot:
         messages: Sequence[Message],
         user_client: TelegramClient,
         tracker: ProgressTracker,
+        user_settings: UserSettings,
     ) -> list[UploadedMedia]:
         tasks = [
             asyncio.create_task(
-                self._prepare_single_item(idx, msg, user_client, tracker),
+                self._prepare_single_item(idx, msg, user_client, tracker, user_settings),
                 name=f"item-{msg.id}",
             )
             for idx, msg in enumerate(messages)
@@ -779,6 +1162,7 @@ class ArchiverBot:
         account_name: str,
         username: Optional[str],
         source_ref: str,
+        user_settings: UserSettings,
         header_prefix: str = "",
     ) -> tuple[int, int]:
         media_messages = [m for m in messages if is_downloadable_media(m)]
@@ -787,7 +1171,12 @@ class ArchiverBot:
 
         if not media_messages:
             await status.edit(f"{prefix}📤 Sending text...")
-            await send_text_only(self.bot_client, destination, caption_source)
+            await send_text_only(
+                self.bot_client,
+                destination,
+                caption_source,
+                user_settings=user_settings,
+            )
             return (1, 1)
 
         file_sizes = {
@@ -799,25 +1188,52 @@ class ArchiverBot:
 
         try:
             if len(media_messages) == 1:
-                item = await self._prepare_single_item(0, media_messages[0], user_client, tracker)
+                item = await self._prepare_single_item(
+                    0, media_messages[0], user_client, tracker, user_settings
+                )
                 uploaded_items = [item]
                 await status.edit(f"{prefix}🚀 Delivering media...")
-                sent_msgs = await send_single_media(self.bot_client, destination, item, caption_source)
+                sent_msgs = await send_single_media(
+                    self.bot_client,
+                    destination,
+                    item,
+                    caption_source,
+                    user_settings=user_settings,
+                )
                 sent_count = 1
             else:
-                uploaded_items = await self._upload_album(media_messages, user_client, tracker)
+                uploaded_items = await self._upload_album(
+                    media_messages, user_client, tracker, user_settings
+                )
                 if not uploaded_items:
                     raise RuntimeError("All media items in the album failed to transfer.")
 
-                await status.edit(
-                    f"{prefix}🚀 Delivering album ({len(uploaded_items)}/{len(media_messages)} items)..."
-                )
-                sent_msgs = await send_album_media(
-                    self.bot_client,
-                    destination,
-                    uploaded_items,
-                    caption_source,
-                )
+                if user_settings.album_mode:
+                    await status.edit(
+                        f"{prefix}🚀 Delivering album ({len(uploaded_items)}/{len(media_messages)} items)..."
+                    )
+                    sent_msgs = await send_album_media(
+                        self.bot_client,
+                        destination,
+                        uploaded_items,
+                        caption_source,
+                        user_settings=user_settings,
+                    )
+                else:
+                    await status.edit(
+                        f"{prefix}🚀 Delivering {len(uploaded_items)} item(s) individually..."
+                    )
+                    sent_msgs = []
+                    for offset, item in enumerate(uploaded_items):
+                        msgs = await send_single_media(
+                            self.bot_client,
+                            destination,
+                            item,
+                            caption_source if offset == 0 else None,
+                            user_settings=user_settings if offset == 0 else None,
+                        )
+                        sent_msgs.extend(msgs)
+
                 sent_count = len(uploaded_items)
 
             self.storage.increment_downloads(user_id, sent_count)
@@ -837,16 +1253,19 @@ class ArchiverBot:
         finally:
             await cleanup_uploads(uploaded_items)
 
-    # ---------------- Request Handlers ----------------
+    # ---------------- Request Handlers (English User Side) ----------------
     async def _process_link_request(
         self,
         event: events.NewMessage.Event,
         parsed: ParsedLink,
     ) -> None:
-        status = await event.reply("🔍 Link ကို စစ်ဆေးနေပါသည်...")
+        assert event.sender_id is not None
+        user_id = event.sender_id
+        user_settings = self.storage.get_user_settings(user_id)
+
+        await self._set_reaction(event.chat_id, event.id, "⚡")
+        status = await event.reply("🔍 Resolving link...")
         try:
-            assert event.sender_id is not None
-            user_id = event.sender_id
             account_name, username = await self._sync_sender_profile(event)
             user_client = await self.sessions.get_client(user_id)
 
@@ -858,10 +1277,10 @@ class ArchiverBot:
                 f"resolve {parsed.entity_ref}",
             )
             if not is_chat_allowed(entity, parsed, self.settings):
-                await status.edit("❌ ဤ Chat သည် `ALLOWED_CHAT_IDS` စာရင်းထဲတွင် မပါဝင်ပါ။")
+                await status.edit("❌ This chat is not in the allowed list.")
                 return
 
-            await status.edit("📥 Message အချက်အလက် ရယူနေပါသည်...")
+            await status.edit("📥 Fetching message metadata...")
             target = await fetch_target_message(user_client, entity, parsed.message_id)
             messages = await collect_album_or_single(user_client, entity, target)
 
@@ -874,17 +1293,18 @@ class ArchiverBot:
                 account_name=account_name,
                 username=username,
                 source_ref=parsed.original,
+                user_settings=user_settings,
             )
-            dest_note = f" → Target Channel (`{target_chat}`)" if target_chat is not None else ""
+            dest_note = f" → Dump Chat (`{target_chat}`)" if target_chat is not None else ""
             if sent < expected:
-                await status.edit(f"⚠️ ပြီးစီးပါပြီ (`{sent}/{expected}` ဖိုင် ပို့နိုင်ခဲ့သည်){dest_note}")
+                await status.edit(f"⚠️ Done with partial success (`{sent}/{expected}` items sent){dest_note}")
             else:
-                await status.edit(f"✅ ပြီးစီးပါပြီ!{dest_note}")
+                await status.edit(f"✅ Done!{dest_note}")
 
         except asyncio.CancelledError:
             LOG.info("Transfer cancelled for %s", parsed.original)
             try:
-                await status.edit("🛑 ဒေါင်းလုဒ်ကို ရပ်တန့်လိုက်ပါပြီ။")
+                await status.edit("🛑 Transfer cancelled.")
             except Exception:
                 pass
             raise
@@ -892,7 +1312,7 @@ class ArchiverBot:
             await status.edit(f"🔐 {exc}")
         except FloodWaitError as exc:
             LOG.exception("FloodWait exhausted for %s", parsed.original)
-            await status.edit(f"⏳ Telegram Rate-Limit ကြောင့် `{exc.seconds}s` စောင့်ရပါမည်။")
+            await status.edit(f"⏳ Rate-limited by Telegram. Please wait `{exc.seconds}s`.")
         except LookupError as exc:
             await status.edit(f"❌ {exc}")
         except RPCError as exc:
@@ -901,6 +1321,9 @@ class ArchiverBot:
         except Exception as exc:
             LOG.exception("Unexpected error for %s", parsed.original)
             await status.edit(f"❌ Error: `{str(exc)[:180]}`")
+        finally:
+            if user_settings.auto_unreact:
+                await self._set_reaction(event.chat_id, event.id, None)
 
     async def _process_batch_request(
         self,
@@ -909,13 +1332,16 @@ class ArchiverBot:
         start_id: int,
         end_id: int,
     ) -> None:
-        status = await event.reply(f"📦 Batch ပြင်ဆင်နေပါသည် (`{start_id}` → `{end_id}`)...")
+        assert event.sender_id is not None
+        user_id = event.sender_id
+        user_settings = self.storage.get_user_settings(user_id)
+
+        await self._set_reaction(event.chat_id, event.id, "⚡")
+        status = await event.reply(f"📦 Preparing batch `{start_id}` → `{end_id}`...")
         sent_units = 0
         failed_units = 0
 
         try:
-            assert event.sender_id is not None
-            user_id = event.sender_id
             account_name, username = await self._sync_sender_profile(event)
             user_client = await self.sessions.get_client(user_id)
 
@@ -927,13 +1353,20 @@ class ArchiverBot:
                 f"resolve batch {start_parsed.entity_ref}",
             )
             if not is_chat_allowed(entity, start_parsed, self.settings):
-                await status.edit("❌ ဤ Chat သည် `ALLOWED_CHAT_IDS` စာရင်းထဲတွင် မပါဝင်ပါ။")
+                await status.edit("❌ This chat is not in the allowed list.")
                 return
 
-            await status.edit(f"📥 Message `{start_id}` မှ `{end_id}` အထိ စစ်ဆေးနေပါသည်...")
-            units = await collect_batch_units(user_client, entity, start_id, end_id)
+            topic_id = start_parsed.topic_id if user_settings.topic_filter else None
+            await status.edit(f"📥 Scanning messages `{start_id}`..`{end_id}`...")
+            units = await collect_batch_units(
+                user_client,
+                entity,
+                start_id,
+                end_id,
+                topic_id=topic_id,
+            )
             if not units:
-                await status.edit("ℹ️ သတ်မှတ်ထားသော အကွာအဝေးအတွင်း ဒေါင်းစရာ Post မတွေ့ပါ။")
+                await status.edit("ℹ️ No downloadable messages found in that range.")
                 return
 
             total_units = len(units)
@@ -955,6 +1388,7 @@ class ArchiverBot:
                         account_name=account_name,
                         username=username,
                         source_ref=source_ref,
+                        user_settings=user_settings,
                         header_prefix=header,
                     )
                     sent_units += 1
@@ -973,20 +1407,20 @@ class ArchiverBot:
                 if idx < total_units and self.settings.batch_delay_seconds > 0:
                     await asyncio.sleep(self.settings.batch_delay_seconds)
 
-            dest_note = f"\n📢 Target Channel: `{target_chat}`" if target_chat is not None else ""
+            dest_note = f"\n📢 Dump Chat: `{target_chat}`" if target_chat is not None else ""
             await status.edit(
-                f"✅ **Batch ပြီးစီးပါပြီ!**\n"
-                f"• အောင်မြင်: `{sent_units}` post(s)\n"
-                f"• မအောင်မြင်: `{failed_units}` post(s){dest_note}"
+                f"✅ **Batch Complete!**\n"
+                f"• Sent: `{sent_units}` post(s)\n"
+                f"• Failed: `{failed_units}` post(s){dest_note}"
             )
 
         except asyncio.CancelledError:
             LOG.info("Batch %s-%s cancelled after %s sent", start_id, end_id, sent_units)
             try:
                 await status.edit(
-                    f"🛑 **Batch ရပ်တန့်လိုက်ပါပြီ**\n"
-                    f"• ရပ်တန့်မီ ပြီးစီးခဲ့သည်: `{sent_units}` post(s)\n"
-                    f"• မအောင်မြင်: `{failed_units}` post(s)"
+                    f"🛑 **Batch Cancelled**\n"
+                    f"• Completed before cancel: `{sent_units}` post(s)\n"
+                    f"• Failed: `{failed_units}` post(s)"
                 )
             except Exception:
                 pass
@@ -995,7 +1429,7 @@ class ArchiverBot:
             await status.edit(f"🔐 {exc}")
         except FloodWaitError as exc:
             await status.edit(
-                f"⏳ Telegram FloodWait (`{exc.seconds}s`) ကြောင့် Batch ရပ်သွားပါသည်။ (`{sent_units}` ခု ပို့ပြီး)"
+                f"⏳ Batch stopped due to Telegram FloodWait (`{exc.seconds}s`). Sent `{sent_units}` so far."
             )
         except RPCError as exc:
             LOG.exception("Batch RPC error")
@@ -1003,6 +1437,9 @@ class ArchiverBot:
         except Exception as exc:
             LOG.exception("Batch unexpected error")
             await status.edit(f"❌ Batch Error: `{str(exc)[:180]}`")
+        finally:
+            if user_settings.auto_unreact:
+                await self._set_reaction(event.chat_id, event.id, None)
 
     # ---------------- Lifecycle ----------------
     def _cleanup_stale_temp_files(self) -> None:
